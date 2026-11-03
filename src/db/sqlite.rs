@@ -653,7 +653,6 @@ impl LiteConn {
         let (ready_tx, ready_rx) = oneshot::channel();
         let (jobs, jobs_rx) = std::sync::mpsc::channel::<Job>();
         let in_tx = Arc::new(AtomicBool::new(false));
-        let thread_in_tx = in_tx.clone();
         let thread_path = path.clone();
         std::thread::Builder::new()
             .name("quarry-sqlite".into())
@@ -677,7 +676,6 @@ impl LiteConn {
                 };
                 while let Ok(job) = jobs_rx.recv() {
                     job(&mut lite);
-                    thread_in_tx.store(!lite.conn.is_autocommit(), Ordering::Relaxed);
                 }
             })
             .map_err(|e| DbError::other(format!("cannot start SQLite thread: {e}")))?;
@@ -692,9 +690,13 @@ impl LiteConn {
 
     async fn call<R: Send + 'static>(&self, f: impl FnOnce(&mut Lite) -> R + Send + 'static) -> DbResult<R> {
         let (tx, rx) = oneshot::channel();
+        let in_tx = self.in_tx.clone();
         self.jobs
             .send(Box::new(move |lite: &mut Lite| {
-                let _ = tx.send(f(lite));
+                let result = f(lite);
+                // Stored before the reply so the caller never wakes to the previous statement's state.
+                in_tx.store(!lite.conn.is_autocommit(), Ordering::Relaxed);
+                let _ = tx.send(result);
             }))
             .map_err(|_| closed())?;
         rx.await.map_err(|_| closed())

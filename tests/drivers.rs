@@ -940,6 +940,20 @@ async fn lite_readonly_never_writes_or_creates_files() {
     assert!(!missing.exists());
 }
 
+/// The prompt's transaction marker reads in_transaction() the moment a statement returns, so a stale
+/// value would show `*` after COMMIT or hide it after BEGIN.
+#[tokio::test]
+async fn lite_transaction_state_is_current_when_the_statement_returns() {
+    let dir = TempDir::new("lite_tx_state");
+    let mut c = lite(dir.file("a.db")).await;
+    for i in 0..2000 {
+        q(&mut c, "BEGIN").await;
+        assert!(c.in_transaction(), "stale after BEGIN on iteration {i}");
+        q(&mut c, "COMMIT").await;
+        assert!(!c.in_transaction(), "stale after COMMIT on iteration {i}");
+    }
+}
+
 #[tokio::test]
 async fn lite_errors_transactions_and_unsupported_features() {
     let dir = TempDir::new("lite_misc");
