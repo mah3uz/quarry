@@ -12,7 +12,7 @@ categories = ["command-line-utilities", "database"]
 
 [dependencies]
 anyhow = "1.0.104"
-arboard = { version = "3.6.1", features = ["wayland-data-control"] }
+arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
 chrono = "0.4.45"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 clap_complete = { version = "~4.6.11", features = ["unstable-dynamic"] }
@@ -44,6 +44,12 @@ ureq = { version = "3.4.2", features = ["json"] }
 url = "2.5.8"
 webpki-roots = "1.0.9"
 which = "8.0.6"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = "thin"
