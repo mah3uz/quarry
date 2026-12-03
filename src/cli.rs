@@ -10,6 +10,7 @@ use crate::config::{Config, SavedConnection};
 use crate::conn::ssh::Tunnel;
 use crate::conn::{ConnSpec, SshSpec, SslMode, passfile};
 use crate::db::{Backend, Connection, ErrorKind};
+use crate::import::{ImportOptions, TxMode};
 
 #[derive(Parser, Debug, Default)]
 #[command(
@@ -143,6 +144,21 @@ pub struct Args {
     /// Continue executing a script after an error
     #[arg(long)]
     pub continue_on_error: bool,
+    /// Run the -f or stdin script in one transaction; refuse it when it can't run in one
+    #[arg(short = '1', long, conflicts_with_all = ["transaction_size", "no_transaction"])]
+    pub single_transaction: bool,
+    /// Commit the -f or stdin script every N statements
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..), conflicts_with = "no_transaction")]
+    pub transaction_size: Option<u64>,
+    /// Let each statement of the -f or stdin script commit on its own
+    #[arg(long)]
+    pub no_transaction: bool,
+    /// Read and count the -f or stdin script's statements without running them
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip the -f or stdin script's statements before input line N (to resume)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pub from_line: Option<u64>,
     /// Print help
     #[arg(long, action = ArgAction::Help)]
     pub help: Option<bool>,
@@ -170,6 +186,21 @@ pub struct Resolved {
 }
 
 impl Args {
+    /// How to run the `-f` or stdin script; error handling and read-only come from the session.
+    pub fn import_options(&self) -> ImportOptions {
+        let tx = match (self.single_transaction, self.transaction_size, self.no_transaction) {
+            (true, _, _) => TxMode::Single,
+            (_, Some(n), _) => TxMode::Every(n),
+            (_, _, true) => TxMode::None,
+            _ => TxMode::Auto,
+        };
+        ImportOptions { tx, dry_run: self.dry_run, from_line: self.from_line, ..Default::default() }
+    }
+
+    pub fn has_import_flags(&self) -> bool {
+        self.import_options() != ImportOptions::default()
+    }
+
     fn has_conn_flags(&self) -> bool {
         self.host.is_some() || self.port.is_some() || self.user.is_some() || self.database.is_some()
             || self.socket.is_some() || self.backend.is_some()

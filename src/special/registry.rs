@@ -25,7 +25,7 @@ pub(super) static COMMANDS: &[CommandSpec] = &[
     cmd(&["\\!", "system"], "\\! command", "Run a shell command.", General, ALL),
     cmd(&["\\echo"], "\\echo text", "Print text.", General, ALL),
     cmd(&["\\e", "\\edit"], "\\e [file] | query \\e", "Edit the query buffer (or a file) in $EDITOR.", General, ALL),
-    cmd(&["\\i", "source", "\\ir", "\\.", ".read"], "\\i file", "Execute statements from a file.", General, ALL),
+    cmd(&["\\i", "source", "\\ir", "\\.", ".read"], "\\i [options] file", "Execute statements from a file (.gz, .zst, .tar too); options: --dry-run, --from-line N, -1 (one transaction), --transaction-size N, --no-transaction.", General, ALL),
     cmd(&["\\history"], "\\history [n]", "Show the last n queries.", General, ALL),
     cmd(&["\\llm", "\\ai"], "\\llm question", "Ask the configured model (quarry --setup-llm) to write SQL for this database; the SQL is put in the prompt for review.", Query, ALL),
     cmd(&["\\theme"], "\\theme [name]", "List themes, or switch to one.", General, ALL),

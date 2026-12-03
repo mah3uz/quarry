@@ -2,6 +2,10 @@ use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
 fn quarry(args: &[&str], stdin: Option<&str>) -> Output {
+    quarry_bytes(args, stdin.map(str::as_bytes))
+}
+
+fn quarry_bytes(args: &[&str], stdin: Option<&[u8]>) -> Output {
     let dir = std::env::temp_dir().join(format!("quarry-cli-test-{}", std::process::id()));
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_quarry"));
     cmd.args(args)
@@ -14,7 +18,7 @@ fn quarry(args: &[&str], stdin: Option<&str>) -> Output {
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn quarry");
     if let Some(input) = stdin {
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
     } else {
         drop(child.stdin.take());
     }
@@ -47,6 +51,23 @@ fn test_dir(name: &str) -> std::path::PathBuf {
 
 fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn fixture(name: &str) -> String {
+    format!("{}/tests/fixtures/dumps/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// A fresh `quarry_test_*` database on the server at `url`, and its URL.
+fn server_db(url: &str, name: &str) -> String {
+    let o = quarry(&[url, "-e", &format!("DROP DATABASE IF EXISTS {name}"), "-e", &format!("CREATE DATABASE {name}")], None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let base = url.trim_end_matches('/');
+    let base = if base.matches('/').count() > 2 { base.rsplit_once('/').unwrap().0 } else { base };
+    format!("{base}/{name}")
 }
 
 fn temp_db(name: &str) -> String {
@@ -90,6 +111,20 @@ fn errors_fail_the_process_and_stop_the_script() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("missing"));
     let o = quarry(&[&db, "-e", "select count(*) from x"], None);
     assert!(stdout(&o).ends_with("0\n"), "statement after the error must not run: {}", stdout(&o));
+
+    let dir = test_dir("err-file");
+    let db = temp_db("err-file");
+    let file = dir.join("s.sql");
+    std::fs::write(&file, "create table x (a int);\nselect * from missing;\ninsert into x values (1);\n").unwrap();
+    let o = quarry(&[&db, "-f", file.to_str().unwrap()], None);
+    let err = stderr(&o);
+    assert!(!o.status.success() && err.contains("missing") && err.contains("s.sql:2"), "{err}");
+    let o = quarry(&[&db, "-e", "select count(*) from x"], None);
+    assert!(
+        stderr(&o).contains("no such table"),
+        "a file runs in one transaction (unlike stdin, which runs as it arrives), so the failure rolled back the create table too: {}",
+        stdout(&o)
+    );
 }
 
 #[test]
@@ -778,4 +813,112 @@ fn copy_is_for_postgres_only() {
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("Postgres") && err.contains("\\i"), "{err}");
+}
+
+#[test]
+fn a_gzipped_dump_loads_with_dash_f() {
+    use std::io::Write;
+    let dir = test_dir("gz");
+    let dump = dir.join("dump.sql.gz");
+    let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(&dump).unwrap(), flate2::Compression::default());
+    gz.write_all(&std::fs::read(fixture("sqlite.sql")).unwrap()).unwrap();
+    gz.finish().unwrap();
+    let db = temp_db("gz");
+    let o = quarry(&[&db, "-f", dump.to_str().unwrap()], None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!((stdout(&o), stderr(&o)), (String::new(), String::new()), "a script that succeeds prints nothing extra when nobody watches");
+    let o = quarry(&[&db, "-F", "csv", "-e", "select hex(avatar) as a, (select count(*) from orders) as n from customers where id = 1"], None);
+    assert_eq!(stdout(&o), "a,n\n00FF,3\n", "{}", stderr(&o));
+}
+
+#[test]
+fn a_pg_dump_with_copy_blocks_loads_with_dash_f() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    let target = server_db(&url, "quarry_test_cli_pgdump");
+    let o = quarry(&[&target, "-f", &fixture("pg18_plain.sql")], None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let q = "select encode(avatar, 'hex') as a, note, (select count(*) from orders) as n from customers where id = 1";
+    let o = quarry(&[&target, "-F", "csv", "-e", q], None);
+    assert_eq!(stdout(&o), "a,note,n\n00ff,likes; semicolons,3\n", "rows that came in COPY blocks: {}", stderr(&o));
+    quarry(&[&url, "-e", "DROP DATABASE quarry_test_cli_pgdump"], None);
+}
+
+#[test]
+fn a_mysqldump_with_raw_binary_bytes_loads_from_stdin_unmodified() {
+    let Some(url) = server("QUARRY_TEST_MYSQL", "mysql://root@127.0.0.1:3306") else { return };
+    let target = server_db(&url, "quarry_test_cli_mybinary");
+    let dump = std::fs::read(fixture("mysql84.sql")).unwrap();
+    assert!(std::str::from_utf8(&dump).is_err(), "the fixture must hold a raw 0xFF byte");
+    let o = quarry_bytes(&[&target], Some(&dump));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = quarry(&[&target, "-F", "csv", "-e", "SELECT HEX(avatar) AS a FROM customers WHERE id = 1"], None);
+    assert_eq!(stdout(&o), "a\n00FF\n", "the byte that isn't UTF-8 reached the server as is: {}", stderr(&o));
+    quarry(&[&url, "-e", "DROP DATABASE quarry_test_cli_mybinary"], None);
+}
+
+#[test]
+fn dry_run_counts_the_statements_and_changes_nothing() {
+    let dir = test_dir("dry");
+    let file = dir.join("s.sql");
+    std::fs::write(&file, "create table t (a int);\ninsert into t values (1);\ninsert into t values (2);\n").unwrap();
+    let db = temp_db("dry");
+    let o = quarry(&[&db, "--dry-run", "-f", file.to_str().unwrap()], None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("2 INSERT") && err.contains("1 CREATE") && err.contains("dry run"), "{err}");
+    let o = quarry(&[&db, "-e", "select count(*) from sqlite_master"], None);
+    assert!(stdout(&o).ends_with("0\n"), "nothing was created: {}", stdout(&o));
+}
+
+#[test]
+fn from_line_resumes_where_a_script_stopped() {
+    let dir = test_dir("resume");
+    let file = dir.join("s.sql");
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, "create table t (a int primary key);\ninsert into t values (1);\ninsert into t values (1);\ninsert into t values (2);\n").unwrap();
+    let db = temp_db("resume");
+    let o = quarry(&[&db, "--no-transaction", "-f", path], None);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("--from-line 3"), "{}", stderr(&o));
+    std::fs::write(&file, "create table t (a int primary key);\ninsert into t values (1);\ninsert into t values (3);\ninsert into t values (2);\n").unwrap();
+    let o = quarry(&[&db, "--from-line", "3", "-f", path], None);
+    assert!(o.status.success(), "the create table and first insert ran already and must be skipped: {}", stderr(&o));
+    let o = quarry(&[&db, "-e", "select group_concat(a) from (select a from t order by a)"], None);
+    assert!(stdout(&o).ends_with("1,2,3\n"), "{}", stdout(&o));
+}
+
+#[test]
+fn readonly_refuses_a_write_in_a_script_but_shows_its_selects() {
+    let dir = test_dir("ro-script");
+    let file = dir.join("s.sql");
+    std::fs::write(&file, "select 'seen' as v;\ninsert into t values (1);\nselect 'later' as v;\n").unwrap();
+    let db = temp_db("ro-script");
+    quarry(&[&db, "-e", "create table t (a int)"], None);
+    let o = quarry(&[&db, "--readonly", "-f", file.to_str().unwrap()], None);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("Read-only mode: statement refused"), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "v\nseen\n", "the SELECT before the write printed, the one after didn't run");
+    let o = quarry(&[&db, "-e", "select count(*) from t"], None);
+    assert!(stdout(&o).ends_with("0\n"), "{}", stdout(&o));
+}
+
+#[test]
+fn a_piped_script_can_include_a_file() {
+    let dir = test_dir("nested");
+    let inc = dir.join("inc.sql");
+    std::fs::write(&inc, "insert into t values (2);\nselect count(*) as n from t;\n").unwrap();
+    let script = format!("create table t (a int);\ninsert into t values (1);\n\\i {}\nselect 'after' as v;\n", inc.display());
+    let o = quarry_in(&dir, &[dir.join("n.db").to_str().unwrap()], &script);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "n\n2\nv\nafter\n", "the included file's rows, then the rest of the script");
+}
+
+#[test]
+fn import_flags_complete_and_contradicting_ones_are_refused() {
+    let o = Command::new(env!("CARGO_BIN_EXE_quarry")).args(["--", "quarry", "--tra"]).env("COMPLETE", "fish").output().unwrap();
+    assert!(stdout(&o).starts_with("--transaction-size\t"), "{}", stdout(&o));
+    let o = quarry(&[":memory:", "-1", "--no-transaction", "-e", "select 1"], None);
+    assert!(!o.status.success() && stderr(&o).contains("cannot be used with"), "{}", stderr(&o));
+    let o = quarry(&[":memory:", "--dry-run", "-e", "select 1"], None);
+    assert!(!o.status.success() && stderr(&o).contains("apply to a script"), "a flag that would do nothing is an error: {}", stderr(&o));
 }

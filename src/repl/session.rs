@@ -1,7 +1,8 @@
 use std::cell::Cell;
-use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::io::{BufRead, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -18,6 +19,8 @@ use crate::config::Config;
 use crate::conn::ConnSpec;
 use crate::conn::ssh::Tunnel;
 use crate::db::{Backend, Catalog, Column, Connection, DbError, ErrorKind, ExecEvent, Notice, PlanNode, Row, Summary};
+use crate::import::run::{self as import_run, Importer, Prescan, Step};
+use crate::import::{ImportOptions, OnError, input};
 use crate::output::sink::Sinks;
 use crate::progress::{Failure, Outcome as TransferOutcome, OutcomeKind, Progress, TransferKind};
 use crate::output::{self, Expanded, OutputOptions, TableFormat, pager};
@@ -26,6 +29,9 @@ use crate::special::{self, Special, Titled, introspect};
 use crate::sql::classify;
 use crate::sql::split::{self, Terminator};
 use crate::theme::ColorDepth;
+
+/// Destructive statements listed when asking before a script runs.
+const DESTRUCTIVE_SHOWN: usize = 5;
 
 pub enum Flow {
     Continue,
@@ -589,7 +595,12 @@ impl Session {
             }
             Special::PipeOnce { command } => self.sinks.pipe_once(&command),
             Special::Edit { file, query } => self.edit_external(file, query),
-            Special::Source { path } => return self.source_file(&path),
+            Special::Source { path, opts } => {
+                let saved = self.last_query.clone();
+                let (_, flow) = self.import_script(Some(Path::new(&path)), opts);
+                self.last_query = saved;
+                return flow;
+            }
             Special::Clip { query } => {
                 let text = query.or_else(|| self.last_query.clone()).unwrap_or_default();
                 match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
@@ -926,63 +937,203 @@ impl Session {
         }
     }
 
-    pub fn source_file(&mut self, path: &str) -> Flow {
-        let p = crate::conn::url::expand_tilde(path);
-        match std::fs::read_to_string(&p) {
-            Ok(text) => {
-                let saved = self.last_query.clone();
-                let (_, flow) = self.run_script(&text);
-                self.last_query = saved;
-                flow
-            }
-            Err(e) => {
-                self.fail(&format!("{}: {e}", p.display()));
-                Flow::Continue
-            }
-        }
-    }
-
-    /// Runs a script that mixes SQL with special commands on their own lines, as psql and mysql input
-    /// files do. Stops at the first error (unless continue_on_error) or at `\q`, which it passes on.
-    pub fn run_script(&mut self, text: &str) -> (bool, Flow) {
+    /// Runs a script file (`None`: stdin) through the importer: SQL mixed with client commands on
+    /// their own lines, as psql and mysql input files are. Stops at the first error unless
+    /// `continue_on_error`, and at `\q`, which it passes on.
+    pub fn import_script(&mut self, path: Option<&Path>, mut opts: ImportOptions) -> (bool, Flow) {
+        let before = self.errors.get();
         let backend = self.conn.backend();
-        let mut sql = String::new();
-        let mut ok = true;
-        for line in text.lines() {
-            let t = line.trim();
-            let delimiter = self.edit.read().unwrap().delimiter.clone();
-            let at_boundary = sql.trim().is_empty() || split::ends_with_terminator(&sql, backend, &delimiter);
-            let is_delimiter = t.to_ascii_lowercase().starts_with("delimiter ");
-            let is_cmd = is_delimiter
-                || (at_boundary && (t.starts_with('\\') || t.starts_with('.')) && special::submits_immediately(t, backend));
-            if !is_cmd {
-                sql.push_str(line);
-                sql.push('\n');
-                continue;
-            }
-            if !self.run_script_sql(&mut sql) {
-                ok = false;
-                if !self.continue_on_error {
+        let delimiter = self.delimiter();
+        opts.read_only = self.readonly;
+        if self.continue_on_error {
+            opts.on_error = OnError::Continue;
+        }
+        let scan = match path {
+            Some(p) => match self.prescan(p, backend, &delimiter) {
+                Some(Ok(scan)) => Some(scan),
+                Some(Err(e)) => {
+                    self.fail(&e.to_string());
                     return (false, Flow::Continue);
                 }
-            }
-            let (cmd_ok, flow) = self.handle_input_checked(t);
-            ok &= cmd_ok;
-            if let Flow::Quit = flow {
-                return (ok, Flow::Quit);
-            }
-            if !cmd_ok && !self.continue_on_error {
+                None => {
+                    self.fail("Cancelled; nothing was executed.");
+                    return (false, Flow::Continue);
+                }
+            },
+            None => None,
+        };
+        if let (Some(p), Some(scan)) = (path, &scan)
+            && !opts.dry_run
+            && !self.confirm_destructive(p, scan)
+        {
+            self.msg(&self.palette.muted("Aborted."));
+            return (true, Flow::Continue);
+        }
+        let input = match path {
+            Some(p) => input::open(p),
+            None => input::stdin(),
+        };
+        let input = match input {
+            Ok(i) => i,
+            Err(e) => {
+                self.fail(&e.to_string());
                 return (false, Flow::Continue);
             }
+        };
+        let had_ddl = scan.as_ref().is_some_and(|s| s.ddl.is_some());
+        let (on_error, dry_run) = (opts.on_error, opts.dry_run);
+        let mut importer = Importer::new(input, scan, backend, &delimiter, self.spec.label(), opts);
+        // Rows written straight to a terminal would be erased by the progress lines redrawn on stderr.
+        let terminals = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+        let live = (!self.interactive && self.opts.format.is_machine() && !self.sinks.is_active() && !terminals)
+            .then(|| self.plain_opts());
+        let limit = if self.interactive && std::io::stdin().is_terminal() { self.config.main.row_limit } else { 0 };
+        let shown = Arc::new(Mutex::new(Shown { live, limit, ..Default::default() }));
+        let sink = shown.clone();
+        importer.show_results(Box::new(move |ev| sink.lock().unwrap_or_else(PoisonError::into_inner).event(ev)));
+
+        let mut view = Some(ProgressView::start(importer.progress(), self.palette.clone()));
+        let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
+        let mut flow = Flow::Continue;
+        let outcome = loop {
+            let cancel = self.conn.cancel_handle();
+            let conn = &mut self.conn;
+            let (step, interrupted) = self.rt.block_on(async {
+                let step = importer.step(conn);
+                tokio::pin!(step);
+                tokio::select! {
+                    s = &mut step => (s, false),
+                    _ = &mut ctrl_c => {
+                        let _ = cancel.cancel().await;
+                        (step.await, true)
+                    }
+                }
+            });
+            self.show_results(&shown, &mut view, &importer);
+            match step {
+                Step::Finished(o) => break *o,
+                _ if interrupted => break self.rt.block_on(importer.abort(&mut self.conn)),
+                Step::Running => {}
+                Step::Meta { text, line } => {
+                    view.take().map(ProgressView::finish);
+                    let (ok, next) = self.handle_input_checked(&text);
+                    if let Flow::Quit = next {
+                        flow = Flow::Quit;
+                        break self.rt.block_on(importer.end_here(&mut self.conn));
+                    }
+                    if !ok && on_error == OnError::Stop {
+                        let o = self.rt.block_on(importer.abort(&mut self.conn));
+                        break command_failed(o, &text, line);
+                    }
+                    view = Some(ProgressView::start(importer.progress(), self.palette.clone()));
+                }
+            }
+            if let Some(v) = &view {
+                let now = importer.progress();
+                v.update(|p| *p = now);
+            }
+        };
+        drop(view);
+        if let Some(s) = shown.lock().unwrap_or_else(PoisonError::into_inner).stream.take() {
+            let _ = write_stdout(&s.close());
         }
-        ok &= self.run_script_sql(&mut sql);
-        (ok, Flow::Continue)
+
+        let done = matches!(outcome.result, OutcomeKind::Done { .. });
+        let errors = outcome.progress.errors.max(u64::from(!done));
+        self.errors.set(self.errors.get() + errors as usize);
+        for f in importer.failures() {
+            let code = f.code.as_deref().map_or("ERROR".to_string(), |c| format!("ERROR {c}"));
+            let at = f.location.as_deref().unwrap_or("");
+            self.err(&format!("{} {at}  {code}  {}", crate::icons::get().error, f.message));
+        }
+        if std::io::stderr().is_terminal() || errors > 0 || dry_run {
+            eprintln!("{}", render_outcome(&outcome, terminal_width(), &self.palette));
+        }
+        self.last = Some((outcome.elapsed, errors == 0));
+        if let Some(db) = self.conn.info().database.clone() {
+            self.spec.database = Some(db);
+        }
+        if had_ddl && self.interactive && self.config.main.auto_refresh_catalog {
+            self.refresh_catalog();
+        }
+        (self.errors.get() == before, flow)
     }
 
-    fn run_script_sql(&mut self, sql: &mut String) -> bool {
-        let ok = sql.trim().is_empty() || self.run_sql(sql, None);
-        sql.clear();
-        ok
+    /// Prints the rows the script's statements returned since the last step, with the progress
+    /// lines out of the way.
+    fn show_results(&mut self, shown: &Mutex<Shown>, view: &mut Option<ProgressView>, importer: &Importer) {
+        let (blocks, notices, truncated) = {
+            let mut s = shown.lock().unwrap_or_else(PoisonError::into_inner);
+            (std::mem::take(&mut s.blocks), std::mem::take(&mut s.notices), s.truncated.take())
+        };
+        if blocks.is_empty() && notices.is_empty() {
+            return;
+        }
+        let paused = view.take().map(ProgressView::finish).is_some();
+        let o = Outcome { blocks, notices, result: Ok(()), truncated, streamed: false, elapsed: Duration::ZERO };
+        // A script's statements aren't timed one by one; the summary has the total.
+        let timing = std::mem::replace(&mut self.timing, false);
+        self.present("", &o, false);
+        self.timing = timing;
+        if paused {
+            *view = Some(ProgressView::start(importer.progress(), self.palette.clone()));
+        }
+    }
+
+    /// Splits and classifies a script file before it runs, with a spinner when that takes a while.
+    /// `None` when Ctrl-C stopped it.
+    fn prescan(&self, path: &Path, backend: Backend, delimiter: &str) -> Option<std::io::Result<Prescan>> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (file, delim, halt) = (path.to_path_buf(), delimiter.to_string(), stop.clone());
+        std::thread::spawn(move || {
+            let open = || {
+                input::open(&file).map(|mut i| {
+                    i.reader = Box::new(Stoppable { inner: i.reader, stop: halt.clone() });
+                    i
+                })
+            };
+            let _ = tx.send(import_run::prescan(open, backend, &delim));
+        });
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let label = crate::icons::plain(&format!("Checking {name}…")).into_owned();
+        let palette = self.palette.clone();
+        self.rt.block_on(async move {
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
+            let delay = tokio::time::sleep(Duration::from_millis(200));
+            tokio::pin!(delay);
+            let mut rx = rx;
+            let mut spinner = None;
+            loop {
+                tokio::select! {
+                    r = &mut rx => return Some(r.unwrap_or_else(|_| Err(std::io::Error::other("checking the file stopped unexpectedly")))),
+                    _ = &mut delay, if spinner.is_none() => spinner = Some(super::spinner::Spinner::start(label.clone(), palette.clone())),
+                    _ = &mut ctrl_c => {
+                        stop.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                }
+            }
+        })
+    }
+
+    /// One question for every destructive statement in the file, instead of one per statement.
+    fn confirm_destructive(&self, path: &Path, scan: &Prescan) -> bool {
+        if scan.destructive.is_empty() || self.config.main.destructive_warning.is_empty() || !self.interactive {
+            return true;
+        }
+        let p = &self.palette;
+        let n = scan.destructive.len();
+        let head = format!("{} {n} destructive statement{} in {}:", crate::icons::get().warning, if n == 1 { "" } else { "s" }, path.display());
+        eprintln!("{}", p.warning(&head));
+        for f in scan.destructive.iter().take(DESTRUCTIVE_SHOWN) {
+            eprintln!("  {} {}", p.muted(&format!("{}:", f.line)), p.warning(&f.what));
+        }
+        if n > DESTRUCTIVE_SHOWN {
+            eprintln!("  {}", p.muted(&crate::icons::plain(&format!("… and {} more", n - DESTRUCTIVE_SHOWN))));
+        }
+        self.confirm(&p.warning("Do you want to proceed?"))
     }
 
     fn watch(&mut self, query: &str, seconds: f64, clear: bool) {
@@ -1152,6 +1303,114 @@ impl Session {
         let outcome = TransferOutcome { progress, elapsed: started.elapsed(), result: kind };
         self.msg(&render_outcome(&outcome, width, &self.palette));
     }
+}
+
+/// The rows a script's statements return: written as they arrive (`live`), or kept for the
+/// session to print between steps.
+#[derive(Default)]
+struct Shown {
+    live: Option<OutputOptions>,
+    stream: Option<output::Stream>,
+    stdout_closed: bool,
+    /// Rows kept per result (0: all).
+    limit: usize,
+    blocks: Vec<Block>,
+    notices: Vec<Notice>,
+    truncated: Option<usize>,
+}
+
+impl Shown {
+    fn event(&mut self, ev: ExecEvent) {
+        match ev {
+            ExecEvent::Columns(columns) => match &self.live {
+                Some(opts) => {
+                    let ended = self.stream.take().map(output::Stream::close).unwrap_or_default();
+                    let (stream, head) = output::Stream::open(columns, opts.clone());
+                    self.stream = Some(stream);
+                    self.write(&(ended + &head));
+                }
+                None => self.blocks.push(Block { columns, rows: Vec::new(), summary: Summary::default() }),
+            },
+            ExecEvent::Rows(mut rows) => {
+                if let Some(s) = self.stream.as_mut() {
+                    let part = s.rows(&rows);
+                    self.write(&part);
+                    return;
+                }
+                let Some(b) = self.blocks.last_mut() else { return };
+                if self.limit > 0 && b.rows.len() + rows.len() > self.limit {
+                    rows.truncate(self.limit.saturating_sub(b.rows.len()));
+                    self.truncated = Some(self.limit);
+                }
+                b.rows.append(&mut rows);
+            }
+            ExecEvent::Done(summary) => match self.stream.take() {
+                Some(s) => self.write(&s.close()),
+                None => {
+                    if let Some(b) = self.blocks.last_mut() {
+                        b.summary = summary;
+                    }
+                }
+            },
+            ExecEvent::Notice(n) => self.notices.push(n),
+        }
+    }
+
+    /// Once nobody reads stdout any more (`| head`), the rest is dropped.
+    fn write(&mut self, text: &str) {
+        if !self.stdout_closed {
+            self.stdout_closed = write_stdout(text).is_err();
+        }
+    }
+}
+
+/// Lets Ctrl-C end a prescan that is still reading.
+struct Stoppable {
+    inner: Box<dyn BufRead + Send>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Stoppable {
+    fn check(&self) -> std::io::Result<()> {
+        match self.stop.load(Ordering::Relaxed) {
+            true => Err(std::io::Error::other("cancelled")),
+            false => Ok(()),
+        }
+    }
+}
+
+impl Read for Stoppable {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.inner.read(buf)
+    }
+}
+
+impl BufRead for Stoppable {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.check()?;
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.inner.consume(n);
+    }
+}
+
+/// A client command in the script failed: the import stopped there as for a failed statement.
+fn command_failed(o: TransferOutcome, text: &str, line: u64) -> TransferOutcome {
+    let OutcomeKind::Cancelled { state, resume_hint } = o.result else { return o };
+    let f = Failure {
+        location: Some(format!("{}:{line}", o.progress.source)),
+        statement_index: None,
+        code: None,
+        message: format!("{text} failed"),
+        statement: None,
+        statement_line: Some(line),
+        state,
+        hint: resume_hint,
+    };
+    TransferOutcome { result: OutcomeKind::Failed(f), ..o }
 }
 
 fn write_stdout(text: &str) -> std::io::Result<()> {

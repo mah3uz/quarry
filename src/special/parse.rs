@@ -1,6 +1,7 @@
 use super::{RelFilter, Special};
 use crate::conn::url::expand_tilde;
 use crate::db::Backend;
+use crate::import::{ImportOptions, TxMode};
 use crate::output::{Expanded, TableFormat};
 use crate::sql::lexer::{TokenKind, tokenize};
 
@@ -78,6 +79,49 @@ fn path_arg(args: &str, usage: &str) -> Result<String, String> {
         [p] => Ok(expand_tilde(p).to_string_lossy().into_owned()),
         [] => Err(format!("missing file name (usage: {usage})")),
         _ => Err(format!("expected one file name; quote names with spaces (usage: {usage})")),
+    }
+}
+
+/// `\i [--dry-run] [--from-line N] [-1 | --single-transaction | --transaction-size N | --no-transaction] file`
+fn source(args: &str, name: &str) -> Parsed {
+    let usage = format!("usage: {name} [--dry-run] [--from-line N] [-1 | --transaction-size N | --no-transaction] file");
+    let mut opts = ImportOptions::default();
+    let mut tx_flag: Option<String> = None;
+    let mut path = None;
+    let mut w = words(args)?.into_iter();
+    while let Some(a) = w.next() {
+        let mut number = || match w.next().map(|n| n.parse::<u64>()) {
+            Some(Ok(n)) if n > 0 => Ok(n),
+            _ => Err(format!("{a} needs a positive number ({usage})")),
+        };
+        let tx = match a.as_str() {
+            "--dry-run" => {
+                opts.dry_run = true;
+                continue;
+            }
+            "--from-line" => {
+                opts.from_line = Some(number()?);
+                continue;
+            }
+            "-1" | "--single-transaction" => TxMode::Single,
+            "--transaction-size" => TxMode::Every(number()?),
+            "--no-transaction" => TxMode::None,
+            o if o.starts_with('-') && o.len() > 1 => return Err(format!("unknown option {o} ({usage})")),
+            _ if path.is_some() => return Err(format!("expected one file name; quote names with spaces ({usage})")),
+            _ => {
+                path = Some(expand_tilde(&a).to_string_lossy().into_owned());
+                continue;
+            }
+        };
+        if let Some(prev) = tx_flag.as_deref().filter(|_| opts.tx != tx) {
+            return Err(format!("{prev} and {a} can't be used together"));
+        }
+        opts.tx = tx;
+        tx_flag = Some(a);
+    }
+    match path {
+        Some(path) => Ok(Special::Source { path, opts }),
+        None => Err(format!("missing file name ({usage})")),
     }
 }
 
@@ -310,7 +354,7 @@ fn parse_backslash(rest: &str, backend: Backend) -> Option<Parsed> {
             Err(_) if args.is_empty() => Special::Edit { file: None, query: None },
             Err(e) => return Some(Err(e)),
         },
-        "i" | "ir" | "include" | "." => return Some(path_arg(args, "\\i file").map(|path| Special::Source { path })),
+        "i" | "ir" | "include" | "." => return Some(source(args, "\\i")),
         "clip" => Special::Clip { query: None },
         "watch" => return Some(watch(args)),
         "f" | "n" => return Some(favorite(args)),
@@ -371,7 +415,7 @@ fn parse_dot(rest: &str) -> Parsed {
         "databases" => Special::ListDatabases { pattern: None, verbose: false },
         "open" => Special::Connect { target: Some(path_arg(args, ".open file")?) },
         "mode" => Special::TableFormat(mode_opt(args)?),
-        "read" => Special::Source { path: path_arg(args, ".read file")? },
+        "read" => source(args, ".read")?,
         "output" if args.is_empty() || args == "stdout" => Special::NoTee,
         "output" => match tee(args, ".output file")? {
             Special::Tee { path, .. } => Special::Tee { path, overwrite: true },
@@ -406,7 +450,7 @@ fn parse_word(input: &str, backend: Backend) -> Option<Parsed> {
             Some(db) => Ok(Special::Connect { target: Some(db) }),
             None => Err("missing database name (usage: use database)".into()),
         },
-        "source" => path_arg(args, "source file").map(|path| Special::Source { path }),
+        "source" => source(args, "source"),
         "tee" => tee(args, "tee [-o] file"),
         "notee" if bare => Ok(Special::NoTee),
         "pager" => Ok(Special::Pager(opt(args))),

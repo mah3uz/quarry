@@ -7,6 +7,7 @@ pub mod transfer;
 mod tests;
 
 use crate::db::{Backend, ResultSet};
+use crate::import::ImportOptions;
 use crate::output::{Expanded, TableFormat};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,8 +98,8 @@ pub enum Special {
     PipeOnce { command: String },
     /// `\e [file]` or `query \e`
     Edit { file: Option<String>, query: Option<String> },
-    /// `\i file`, `source file`, `.read file`
-    Source { path: String },
+    /// `\i [options] file`, `source [options] file`, `.read [options] file`
+    Source { path: String, opts: ImportOptions },
     /// `query \clip`
     Clip { query: Option<String> },
     /// `\watch [sec] [-c] query` or `query \watch sec`

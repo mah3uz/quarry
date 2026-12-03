@@ -30,6 +30,55 @@ as special commands when they appear between statements. Everything else is sent
 SQL. Word forms such as `use db` are sent as SQL there too. A `\q` stops the script. `\i file` in the
 REPL runs a file the same way.
 
+Results of statements that return rows (a `SELECT` in the script) are printed as they are for `-e`.
+Other statements run silently, and the script ends with one summary line: statements, rows, how it
+was committed. Without a terminal on stderr, a script that succeeds prints no summary.
+
+## Importing dumps
+
+`-f`, stdin and `\i` all load dumps from `pg_dump`, `mysqldump`, `mariadb-dump`, `sqlite3 .dump`
+and quarry's own `\dump`, including Postgres `COPY … FROM stdin` blocks:
+
+```sh
+quarry postgres://me@localhost/app -f app.sql.gz
+zstd -dc shop.sql.zst | quarry mysql://root@127.0.0.1/shop
+```
+
+**Compressed files.** gzip, zstd and tar archives (`.tar`, `.tar.gz`, `.tar.zst`) holding one
+`.sql` file are recognised by their content, not their name. A `pg_dump` custom-format archive is
+refused with a pointer to `pg_restore`.
+
+**Transactions.** By default a file runs in one transaction on Postgres and SQLite, so a failure
+leaves the database as it was. A script that has its own `BEGIN`/`COMMIT`, or a statement that
+can't run in a transaction (`VACUUM`, `CREATE INDEX CONCURRENTLY`, `CREATE DATABASE`), runs each
+statement on its own instead, and the summary says why. A script piped on stdin can't be checked
+first, so each statement commits on its own; pass `-1` to load it in one transaction, which is also
+much faster when every commit waits for the disk. MySQL can't roll back DDL: quarry turns autocommit
+off and commits at each DDL statement and at the end.
+
+| Option | Commits |
+|---|---|
+| (none) | As above |
+| `-1`, `--single-transaction` | Once, at the end. Refused up front when the script can't run in one transaction. |
+| `--transaction-size N` | Every `N` statements |
+| `--no-transaction` | After every statement |
+
+**Stop or continue.** The first failing statement stops the import and rolls back what isn't
+committed. The error shows the file and line, the statement, and what state the database is in.
+`--continue-on-error` skips failing statements instead (each one in its own savepoint on Postgres)
+and counts them; the exit status is still 1.
+
+**Resuming.** When some of the work was committed before the failure, the message says where to
+pick up: fix the problem and run the same file with `--from-line N`, which skips the statements
+before line `N`.
+
+**Dry run.** `--dry-run` reads the whole file and prints how many statements of each kind it holds
+(`120 INSERT · 14 CREATE · …`) and how it would be committed. Nothing is sent to the server.
+
+In the REPL, `\i` takes the same options before the file name (`\i -1 --dry-run dump.sql.gz`),
+shows a progress bar, and asks once before a file with destructive statements, listing the first
+few. Ctrl-C cancels the running statement and rolls back.
+
 ## Output
 
 | Situation | Format |
@@ -63,6 +112,7 @@ terminal; `--no-color` or `NO_COLOR=1` turns it off everywhere.
 ## Errors and exit codes
 
 - A failing statement stops the script and quarry **exits with status 1**. Errors go to stderr.
+  In a file run in one transaction (the default), the statements before it are rolled back too.
 - A failing special command counts the same: an unknown command, `\d` on a table that doesn't
   exist, `\i` on a file that can't be read.
 - `--continue-on-error` keeps going after a failure. The exit status is still 1 if anything failed.
@@ -108,7 +158,7 @@ Set `log_queries = true` in the config and quarry appends one line per statement
 ```
 
 The fields are tab-separated: time, duration, outcome, and the statement with newlines flattened.
-It covers the REPL and scripts, not the TUI. Statements that look like they contain passwords are
+It covers the REPL and `-e`, not scripts run with `-f`, stdin or `\i`, and not the TUI. Statements that look like they contain passwords are
 left out.
 
 ## Related

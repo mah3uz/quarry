@@ -1,4 +1,5 @@
 use super::*;
+use crate::import::{ImportOptions, TxMode};
 use crate::db::Backend::{MySql, Postgres, Sqlite};
 
 fn ok(input: &str, b: Backend) -> Special {
@@ -135,8 +136,9 @@ fn output_redirection() {
     assert_eq!(ok("\\! echo a;", Postgres), Special::System { command: "echo a;".into() }, "shell commands keep `;`");
     assert_eq!(ok("\\echo hello  world", Postgres), Special::Echo("hello  world".into()));
     let home = dirs::home_dir().unwrap();
-    assert_eq!(ok("\\i ~/q.sql", Postgres), Special::Source { path: home.join("q.sql").to_string_lossy().into() });
-    assert_eq!(ok("source x.sql", MySql), Special::Source { path: "x.sql".into() });
+    let plain = ImportOptions::default();
+    assert_eq!(ok("\\i ~/q.sql", Postgres), Special::Source { path: home.join("q.sql").to_string_lossy().into(), opts: plain.clone() });
+    assert_eq!(ok("source x.sql", MySql), Special::Source { path: "x.sql".into(), opts: plain.clone() });
     assert!(err("\\i", Postgres).contains("missing file"));
     assert_eq!(
         ok("\\export csv \"out file.csv\" select * from t;", Postgres),
@@ -213,7 +215,7 @@ fn sqlite_dot_commands_only_on_sqlite() {
     assert_eq!(ok(".open other.db", Sqlite), Special::Connect { target: Some("other.db".into()) });
     assert_eq!(ok(".mode line", Sqlite), Special::TableFormat(Some(TableFormat::Vertical)));
     assert_eq!(ok(".mode csv", Sqlite), Special::TableFormat(Some(TableFormat::Csv)));
-    assert_eq!(ok(".read a.sql", Sqlite), Special::Source { path: "a.sql".into() });
+    assert_eq!(ok(".read a.sql", Sqlite), Special::Source { path: "a.sql".into(), opts: ImportOptions::default() });
     assert_eq!(ok(".output o.txt", Sqlite), Special::Tee { path: "o.txt".into(), overwrite: true });
     assert_eq!(ok(".output stdout", Sqlite), Special::NoTee);
     assert_eq!(ok(".once o.txt", Sqlite), Special::Once { path: "o.txt".into(), overwrite: true });
@@ -276,4 +278,23 @@ fn help_lists_backend_commands_and_topics() {
     assert!(t.starts_with("\\dt[+] [pattern]\n") && t.contains(".tables"), "{t}");
     assert!(help_text(Some("\\nope"), Postgres).contains("No help"));
     assert_eq!(lookup("desc").map(|c| c.names[0]), Some("\\d"));
+}
+
+#[test]
+fn include_takes_import_options_before_the_file() {
+    let opts = |input: &str, b| match ok(input, b) {
+        Special::Source { path, opts } => (path, opts),
+        other => panic!("{other:?}"),
+    };
+    let (path, o) = opts("\\i --dry-run --from-line 120 -1 dump.sql.gz", Postgres);
+    assert_eq!(path, "dump.sql.gz");
+    assert_eq!((o.dry_run, o.from_line, o.tx), (true, Some(120), TxMode::Single));
+    assert_eq!(opts("source --transaction-size 500 'my dump.sql'", MySql).1.tx, TxMode::Every(500));
+    assert_eq!(opts(".read --no-transaction a.sql", Sqlite).1.tx, TxMode::None);
+    assert_eq!(opts("\\i -1 --single-transaction a.sql", Postgres).1.tx, TxMode::Single, "the same mode twice is fine");
+    assert!(err("\\i -1 --no-transaction a.sql", Postgres).contains("can't be used together"), "contradicting modes are refused");
+    assert!(err("\\i --transaction-size 0 a.sql", Postgres).contains("positive number"));
+    assert!(err("\\i --from-line a.sql", Postgres).contains("positive number"), "the file is not taken as the number");
+    assert!(err("\\i --frm-line 3 a.sql", Postgres).contains("unknown option --frm-line"), "a typo must not run the file without it");
+    assert!(err("\\i --dry-run", Postgres).contains("missing file"));
 }
