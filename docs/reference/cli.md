@@ -49,14 +49,15 @@ See [TLS and SSH tunnels](/advanced/tls-ssh).
 | `--file FILE` | `-f` | Run the SQL in a file and exit. The file can be gzip or zstd compressed, or a tar archive holding one `.sql` file. |
 | `--format FORMAT` | `-F` | Output format: `rounded`, `psql`, `csv`, `tsv`, `json`, `markdown`, … See [Output formats](/reference/output-formats). |
 | `--continue-on-error` | | Keep going after a failing statement |
-| `--dump FILE` | | Write a SQL script of the database to `FILE` and exit; `-` is stdout (never compressed), `.gz` and `.zst` compress. Refuses to replace an existing file (use `\dump -o` through `-e` for that). Silent on success unless stderr is a terminal; exits non-zero on failure |
+| `--dump FILE` | | Write a SQL script of the database to `FILE` and exit; `-` is stdout (never compressed), `.gz` and `.zst` compress. Refuses to replace an existing file unless `--overwrite` is given. Silent on success unless stderr is a terminal; exits non-zero on failure |
+| `--overwrite` | | With `--dump`, replace `FILE` if it exists |
 | `--dump-table TABLE` | | With `--dump`, dump only this table. Repeatable |
 | `--schema-only` | | With `--dump`, write no rows |
 | `--data-only` | | With `--dump`, write no schema |
 | `--rows-per-insert N` | | With `--dump`, rows per `INSERT` statement (default 500) |
-| `--single-transaction` | `-1` | Run the `-f` or stdin script in one transaction. quarry refuses to start when the script can't run in one: it has its own `BEGIN`/`COMMIT`, or, on MySQL, DDL. |
+| `--single-transaction` | `-1` | Run the `-f` or stdin script in one transaction (piped stdin is spooled to a temporary file first, so it is checked and run like `-f`). quarry refuses to start when the script can't run in one: it has its own `BEGIN`/`COMMIT`, or, on MySQL, DDL. |
 | `--transaction-size N` | | Commit the `-f` or stdin script every `N` statements |
-| `--no-transaction` | | Let each statement of the `-f` or stdin script commit on its own |
+| `--no-transaction` | | Let each statement of the `-f` or stdin script commit on its own. Stdin is then streamed as it arrives, not copied to a temporary file first |
 | `--dry-run` | | Read the `-f` or stdin script and count its statements by type, without running any |
 | `--from-line N` | | Skip the script's statements before input line `N`, to resume where a failed run stopped |
 

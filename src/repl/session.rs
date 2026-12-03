@@ -1548,10 +1548,10 @@ impl BufRead for LogTee {
     }
 
     fn consume(&mut self, n: usize) {
-        if n > 0 {
-            if let Ok(buf) = self.inner.fill_buf() {
-                let _ = self.tx.send(buf[..n.min(buf.len())].to_vec());
-            }
+        if n > 0
+            && let Ok(buf) = self.inner.fill_buf()
+        {
+            let _ = self.tx.send(buf[..n.min(buf.len())].to_vec());
         }
         self.inner.consume(n);
     }
@@ -1854,6 +1854,18 @@ mod tests {
 
     fn plain() -> Palette {
         Palette::new(Theme::default(), ColorDepth::None)
+    }
+
+    #[test]
+    fn a_script_result_cut_at_the_row_limit_says_so() {
+        use crate::db::Value;
+        let mut shown = Shown { limit: 3, ..Default::default() };
+        shown.event(ExecEvent::Columns(vec![Column::new("n", "int")]));
+        for chunk in [0..2, 2..5] {
+            shown.event(ExecEvent::Rows(chunk.map(|i| vec![Value::Int(i)]).collect()));
+        }
+        assert_eq!(shown.blocks[0].rows.len(), 3);
+        assert_eq!(shown.truncated, Some(3), "present() prints '(showing the first 3 rows)' from this");
     }
 
     #[test]

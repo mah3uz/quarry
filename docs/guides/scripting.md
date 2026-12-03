@@ -51,9 +51,12 @@ refused with a pointer to `pg_restore`.
 **Transactions.** By default a file runs in one transaction on Postgres and SQLite, so a failure
 leaves the database as it was. A script that has its own `BEGIN`/`COMMIT`, or a statement that
 can't run in a transaction (`VACUUM`, `CREATE INDEX CONCURRENTLY`, `CREATE DATABASE`), runs each
-statement on its own instead, and the summary says why. A script piped on stdin can't be checked
-first, so each statement commits on its own; pass `-1` to load it in one transaction, which is also
-much faster when every commit waits for the disk. MySQL can't roll back DDL: quarry turns autocommit
+statement on its own instead, and the summary says why. A script piped on stdin is first
+copied to a private temporary file (shown as "Reading stdin…" when it takes a moment, and removed
+when quarry exits, however it exits), then checked and run exactly like `-f`, so it gets the same
+transaction and the same speed: 20,000 piped `INSERT`s into Postgres take about as long as with
+`-f`, instead of a disk flush per statement. Pass `--no-transaction` to stream stdin as it arrives
+instead, without the copy. MySQL can't roll back DDL: quarry turns autocommit
 off and commits at each DDL statement and at the end.
 
 | Option | Commits |
@@ -158,8 +161,9 @@ Set `log_queries = true` in the config and quarry appends one line per statement
 ```
 
 The fields are tab-separated: time, duration, outcome, and the statement with newlines flattened.
-It covers the REPL and `-e`, not scripts run with `-f`, stdin or `\i`, and not the TUI. Statements that look like they contain passwords are
-left out.
+It covers the REPL, `-e` and scripts run with `-f`, stdin or `\i`, but not the TUI. A statement of
+a script is logged with `-` for the duration and `script` for the outcome, since the script's
+summary has the totals and failures. Statements that look like they contain passwords are left out.
 
 ## Related
 
