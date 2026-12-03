@@ -979,7 +979,7 @@ impl Session {
             }
         };
         let had_ddl = scan.as_ref().is_some_and(|s| s.ddl.is_some());
-        let on_error = opts.on_error;
+        let (on_error, dry_run) = (opts.on_error, opts.dry_run);
         let mut importer = Importer::new(input, scan, backend, &delimiter, self.spec.label(), opts);
         // Rows written straight to a terminal would be erased by the progress lines redrawn on stderr.
         let terminals = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
@@ -1044,7 +1044,7 @@ impl Session {
             let at = f.location.as_deref().unwrap_or("");
             self.err(&format!("{} {at}  {code}  {}", crate::icons::get().error, f.message));
         }
-        if std::io::stderr().is_terminal() || errors > 0 {
+        if std::io::stderr().is_terminal() || errors > 0 || dry_run {
             eprintln!("{}", render_outcome(&outcome, terminal_width(), &self.palette));
         }
         self.last = Some((outcome.elapsed, errors == 0));
