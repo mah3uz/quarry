@@ -85,6 +85,9 @@ Warnings appear as notices when the TUI starts.
 | `themes` | <kbd>Ctrl</kbd>+<kbd>Y</kbd> | Theme picker |
 | `history` | <kbd>Ctrl</kbd>+<kbd>R</kbd> | Query history |
 | `quit` | <kbd>Ctrl</kbd>+<kbd>Q</kbd> | Quit |
+| `import` | <kbd>Alt</kbd>+<kbd>I</kbd> | Import an SQL file into the database |
+| `dump` | <kbd>Alt</kbd>+<kbd>D</kbd> | Dump the database to an SQL file |
+| `cancel_job` | <kbd>Alt</kbd>+<kbd>K</kbd> | Cancel the running export, dump or import |
 
 ### Query tabs
 
@@ -97,7 +100,7 @@ Warnings appear as notices when the TUI starts.
 | `explain_analyze` | <kbd>Shift</kbd>+<kbd>F7</kbd> | Explain analyze |
 | `format_sql` | <kbd>Alt</kbd>+<kbd>F</kbd> | Format the SQL |
 | `save_favorite` | <kbd>Ctrl</kbd>+<kbd>S</kbd> | Save the query as a favourite |
-| `export` | <kbd>Ctrl</kbd>+<kbd>X</kbd> | Export results to a file |
+| `export` | <kbd>Ctrl</kbd>+<kbd>X</kbd> | Export the table or the query's rows to a file (runs the query again into it) |
 | `editor_smaller` | <kbd>Ctrl</kbd>+<kbd>↑</kbd> | Make the editor smaller |
 | `editor_larger` | <kbd>Ctrl</kbd>+<kbd>↓</kbd> | Make the editor larger |
 
@@ -194,6 +197,9 @@ After the `explorer_script` key, the next key (<kbd>s</kbd> <kbd>i</kbd> <kbd>u<
 | `explorer_script` | <kbd>g</kbd> | Write a statement for the table, with s i u d c x n next |
 | `explorer_filter` | <kbd>/</kbd> | Filter the tree |
 | `explorer_reload` | <kbd>r</kbd>, <kbd>F5</kbd> | Reload the schema |
+| `explorer_export` | <kbd>e</kbd> | Export the table to a file |
+| `explorer_dump` | <kbd>D</kbd> | Dump the database (or the selected table) to an SQL file |
+| `explorer_import` | <kbd>I</kbd> | Import an SQL file into the database |
 | `explorer_new_connection` | <kbd>n</kbd> | New connection |
 | `explorer_disconnect` | <kbd>Ctrl</kbd>+<kbd>X</kbd> | Disconnect |
 
