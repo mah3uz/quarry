@@ -299,6 +299,16 @@ pub enum ExecEvent {
     Notice(Notice),
 }
 
+/// What [`Connection::execute_batch`] ran.
+#[derive(Debug, Default)]
+pub struct Batch {
+    /// One per statement that succeeded: the first `done.len()` statements, in order.
+    pub done: Vec<Summary>,
+    /// Why statement `done.len()` failed; the statements after it had no effect.
+    pub error: Option<DbError>,
+    pub notices: Vec<Notice>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResultSet {
     pub columns: Vec<Column>,
@@ -468,6 +478,18 @@ impl Connection {
         match self {
             Connection::MySql(c) => c.execute_raw(sql, tx).await,
             other => Err(DbError::query(format!("{} needs SQL in valid UTF-8", other.backend()))),
+        }
+    }
+
+    /// Runs statements that return no rows and don't start or end a transaction without waiting for
+    /// each one's reply, stopping at the first that fails. Postgres pipelines them when a transaction
+    /// is open (a failure there makes the rest fail) and runs them one by one otherwise; MySQL sends
+    /// one multi-statement query, which the server stops at the first error.
+    pub async fn execute_batch(&mut self, statements: &[&[u8]]) -> Batch {
+        match self {
+            Connection::Postgres(c) => c.execute_batch(statements).await,
+            Connection::MySql(c) => c.execute_batch(statements).await,
+            Connection::Sqlite(_) => Batch { error: Some(DbError::other("SQLite runs statements one by one")), ..Batch::default() },
         }
     }
 

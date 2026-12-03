@@ -264,6 +264,17 @@ fn is_single_statement(sql: &str) -> bool {
     crate::sql::split::split(sql, B, ";").len() == 1
 }
 
+async fn command_count(stream: SimpleQueryStream) -> DbResult<u64> {
+    let mut stream = pin!(stream);
+    let mut count = 0;
+    while let Some(m) = stream.next().await {
+        if let SimpleQueryMessage::CommandComplete(n) = m.map_err(pg_err)? {
+            count = n;
+        }
+    }
+    Ok(count)
+}
+
 async fn flush(batch: &mut Vec<Row>, tx: &mpsc::Sender<ExecEvent>) -> bool {
     if batch.is_empty() {
         return true;
@@ -463,6 +474,47 @@ impl PgConn {
             _ => {}
         }
         self.settle(res)
+    }
+
+    /// See [`Connection::execute_batch`]. Each statement is its own Query message, so a failure is
+    /// that statement's own error; the replies after it (25P02) are dropped unread.
+    pub async fn execute_batch(&mut self, statements: &[&[u8]]) -> Batch {
+        while self.notices.try_recv().is_ok() {}
+        let mut out = Batch::default();
+        // Outside a transaction a statement after a failed one would still run, so each waits.
+        let window = if self.in_tx { statements.len().max(1) } else { 1 };
+        'chunks: for chunk in statements.chunks(window) {
+            let mut sent = Vec::with_capacity(chunk.len());
+            for sql in chunk {
+                let res = match std::str::from_utf8(sql) {
+                    Ok(sql) => self.client.simple_query_raw(sql).await.map_err(pg_err),
+                    Err(_) => Err(DbError::query("SQL is not valid UTF-8")),
+                };
+                let failed = res.is_err();
+                sent.push(res);
+                if failed {
+                    break;
+                }
+            }
+            for res in sent {
+                let res = match res {
+                    Ok(stream) => command_count(stream).await,
+                    Err(e) => Err(e),
+                };
+                match res {
+                    Ok(n) => out.done.push(Summary { rows_affected: Some(n), ..Default::default() }),
+                    Err(e) => {
+                        out.error = Some(e);
+                        break 'chunks;
+                    }
+                }
+            }
+        }
+        while let Ok(n) = self.notices.try_recv() {
+            out.notices.push(n);
+        }
+        out.error = self.settle(out.error.map_or(Ok(()), Err)).err();
+        out
     }
 
     /// A lost connection takes its transaction with it.

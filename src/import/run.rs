@@ -18,6 +18,9 @@ use crate::sql::lexer::{Token, TokenKind, tokenize, unquote_ident};
 
 const SLICE: Duration = Duration::from_millis(50);
 const SLICE_STATEMENTS: u32 = 500;
+/// Statements sent without waiting for each one's reply: at most this many, and this many bytes.
+const WINDOW: usize = 500;
+const WINDOW_BYTES: usize = 1 << 20;
 /// Statements are classified from this many leading bytes; a dump's INSERT can be megabytes.
 const HEAD: usize = 1024;
 const EXCERPT: usize = 300;
@@ -164,6 +167,19 @@ pub struct Importer {
     notices: Vec<Notice>,
     failures: Vec<Failure>,
     results: Option<Results>,
+    /// Statements to send together; see [`Importer::batchable`].
+    window: Vec<Queued>,
+    window_bytes: usize,
+    /// MySQL: below max_allowed_packet.
+    window_cap: usize,
+}
+
+struct Queued {
+    text: String,
+    raw: Option<Vec<u8>>,
+    line: u64,
+    index: u64,
+    shape: Shape,
 }
 
 impl Importer {
@@ -204,6 +220,9 @@ impl Importer {
             notices: Vec::new(),
             failures: Vec::new(),
             results: None,
+            window: Vec::new(),
+            window_bytes: 0,
+            window_cap: WINDOW_BYTES,
         }
     }
 
@@ -244,15 +263,24 @@ impl Importer {
         let mut n = 0;
         loop {
             if n >= SLICE_STATEMENTS || began.elapsed() >= SLICE {
+                if let Some(o) = self.flush(conn).await {
+                    return self.finish(o);
+                }
                 return Step::Running;
             }
             let item = match self.reader.next() {
                 None => {
+                    if let Some(o) = self.flush(conn).await {
+                        return self.finish(o);
+                    }
                     let o = self.end(conn).await;
                     return self.finish(o);
                 }
                 Some(Err(e)) => {
                     let line = self.reader.line();
+                    if let Some(o) = self.flush(conn).await {
+                        return self.finish(o);
+                    }
                     let o = self.input_failed(conn, e, line).await;
                     return self.finish(o);
                 }
@@ -269,6 +297,9 @@ impl Importer {
                     let skipped = self.opts.from_line.is_some_and(|f| line < f);
                     if skipped || self.opts.dry_run || ignored_meta(&text, self.backend) {
                         continue;
+                    }
+                    if let Some(o) = self.flush(conn).await {
+                        return self.finish(o);
                     }
                     if (self.ours || self.autocommit.is_some())
                         && changes_connection(&text, self.backend)
@@ -365,6 +396,13 @@ impl Importer {
             }
             self.autocommit = Some(saved);
         }
+        if self.backend == Backend::MySql && self.opts.on_error == OnError::Stop {
+            let packet = match conn.query("SELECT @@max_allowed_packet").await {
+                Ok(rs) => rs.rows.first().and_then(|r| r.first()).and_then(|v| v.display().parse::<usize>().ok()),
+                Err(_) => None,
+            };
+            self.window_cap = packet.map_or(0, |p| p.saturating_sub(1).min(WINDOW_BYTES));
+        }
         None
     }
 
@@ -399,6 +437,13 @@ impl Importer {
         if self.opts.dry_run {
             bump(&mut self.kinds, shape.verb.as_deref());
             return None;
+        }
+        if self.batchable(conn, &shape, &text, raw.as_deref()) {
+            let index = self.index;
+            return self.queue(conn, Queued { text, raw, line, index, shape }).await;
+        }
+        if let Some(o) = self.flush(conn).await {
+            return Some(o);
         }
         if self.opts.read_only && !classify::is_read_only(&text, self.backend) {
             return self.failed(conn, line, &text, DbError::query(READ_ONLY), false).await;
@@ -443,12 +488,84 @@ impl Importer {
                 if savepoint && let Err(e) = control(conn, &format!("RELEASE SAVEPOINT {SAVEPOINT}")).await {
                     return self.failed(conn, line, &text, e, false).await;
                 }
-                self.succeeded(conn, &shape, line);
+                self.succeeded(conn.in_transaction(), &shape, line);
                 self.commit_batch(conn, line, &text).await
             }
             Err(Fail::Db(e)) => self.failed(conn, line, &text, e, savepoint).await,
             Err(Fail::Input(e)) => Some(self.input_failed(conn, e, line).await),
         }
+    }
+
+    /// Statements that return no rows and can't end a transaction, under `OnError::Stop`: nothing may
+    /// run after one that fails. In a Postgres transaction every later statement fails too; MySQL stops
+    /// a multi-statement query at the first error, and only DML goes so nothing commits implicitly.
+    fn batchable(&self, conn: &Connection, shape: &Shape, text: &str, raw: Option<&[u8]>) -> bool {
+        let verbs: &[&str] = match self.backend {
+            Backend::Postgres if conn.in_transaction() && raw.is_none() => {
+                &["INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "COMMENT", "GRANT", "REVOKE", "TRUNCATE", "SET"]
+            }
+            Backend::MySql => &["INSERT", "REPLACE", "UPDATE", "DELETE"],
+            _ => return false,
+        };
+        self.opts.on_error == OnError::Stop
+            && !self.opts.read_only
+            && raw.map_or(text.len(), <[u8]>::len) + 3 <= self.window_cap
+            && shape.first.as_deref().is_some_and(|v| verbs.contains(&v))
+            && shape.non_tx.is_none()
+            && !mentions(text, "returning")
+    }
+
+    async fn queue(&mut self, conn: &mut Connection, q: Queued) -> Option<Outcome> {
+        let bytes = q.raw.as_ref().map_or(q.text.len(), Vec::len) + 3;
+        if self.window_bytes + bytes > self.window_cap
+            && let Some(o) = self.flush(conn).await
+        {
+            return Some(o);
+        }
+        self.window_bytes += bytes;
+        self.window.push(q);
+        // A commit must not land between statements already sent.
+        let commits = match self.plan {
+            Plan::Wrap(n) if !self.user_tx => self.batch + self.window.len() as u64 >= n,
+            _ => false,
+        };
+        if self.window.len() >= WINDOW || commits {
+            return self.flush(conn).await;
+        }
+        None
+    }
+
+    /// Runs the queued statements; `Some` when the import ends here.
+    async fn flush(&mut self, conn: &mut Connection) -> Option<Outcome> {
+        if self.window.is_empty() {
+            return None;
+        }
+        let window = std::mem::take(&mut self.window);
+        self.window_bytes = 0;
+        let sql: Vec<&[u8]> = window.iter().map(|q| q.raw.as_deref().unwrap_or(q.text.as_bytes())).collect();
+        let before = conn.in_transaction();
+        self.inflight = Some(window[0].line);
+        let batch = conn.execute_batch(&sql).await;
+        self.inflight = None;
+        // MySQL with autocommit off: the first statement opens the transaction.
+        let in_tx = before || conn.in_transaction();
+        let warnings = batch.done.iter().map(|s| u64::from(s.warnings)).sum();
+        self.absorb(Drained { rows: 0, warnings, notices: batch.notices });
+        for (q, s) in window.iter().zip(&batch.done) {
+            self.progress.rows += s.rows_affected.unwrap_or(0);
+            self.succeeded(in_tx, &q.shape, q.line);
+            if let Some(o) = self.commit_batch(conn, q.line, &q.text).await {
+                return Some(o);
+            }
+        }
+        let e = batch.error?;
+        let ran = batch.done.len();
+        let q = &window[ran];
+        // The statements queued after it didn't run.
+        self.progress.statements -= (window.len() - ran - 1) as u64;
+        self.progress.line = Some(q.line);
+        self.index = q.index;
+        self.failed(conn, q.line, &q.text, e, false).await
     }
 
     fn cannot_wrap(&self, shape: &Shape) -> Option<String> {
@@ -478,14 +595,14 @@ impl Importer {
         Ok(())
     }
 
-    fn succeeded(&mut self, conn: &Connection, shape: &Shape, line: u64) {
+    fn succeeded(&mut self, in_tx: bool, shape: &Shape, line: u64) {
         if shape.ddl {
             self.ddl_done += 1;
         }
         if let Some(i) = shape.object {
             self.objects[i] += 1;
         }
-        if conn.in_transaction() {
+        if in_tx {
             if self.pending == 0 {
                 self.uncommitted = Some(line);
             }
@@ -859,6 +976,10 @@ fn excerpt(sql: &str) -> String {
     }
 }
 
+fn mentions(text: &str, word: &str) -> bool {
+    text.as_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
+}
+
 fn bump(kinds: &mut Vec<(String, u64)>, verb: Option<&str>) {
     let verb = verb.unwrap_or("OTHER");
     match kinds.iter_mut().find(|(k, _)| k == verb) {
@@ -1001,11 +1122,11 @@ impl Shape {
         let w = |i: usize| up.get(i).map_or("", String::as_str);
         let first = (!w(0).is_empty()).then(|| w(0).to_string());
         let verb = if w(0) == "WITH" { classify::main_verb(text, backend) } else { first.clone() };
-        let tx = classify::transaction_effect(&head, backend);
         let controls_tx = matches!(
             w(0),
             "BEGIN" | "START" | "COMMIT" | "END" | "ABORT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "PREPARE"
         );
+        let tx = if controls_tx { classify::transaction_effect(&head, backend) } else { TxEffect::None };
         let non_tx = match (backend, w(0), w(1)) {
             (Backend::Postgres | Backend::Sqlite, "VACUUM", _) => Some("VACUUM".to_string()),
             (Backend::Sqlite, "ATTACH" | "DETACH", _) => Some(w(0).to_string()),

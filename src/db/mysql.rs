@@ -454,6 +454,65 @@ impl MyConn {
         res
     }
 
+    /// See [`Connection::execute_batch`]: one multi-statement query, one result per statement.
+    pub async fn execute_batch(&mut self, statements: &[&[u8]]) -> Batch {
+        let mut sql = Vec::with_capacity(statements.iter().map(|s| s.len() + 3).sum());
+        for (i, s) in statements.iter().enumerate() {
+            if i > 0 {
+                // The newline ends a `-- ` or `#` comment the statement may end with.
+                sql.extend_from_slice(b"\n;\n");
+            }
+            sql.extend_from_slice(s);
+        }
+        let mut out = Batch::default();
+        match self.conn.query_iter(sql).await {
+            Err(e) => out.error = Some(my_err(e)),
+            Ok(mut qr) => {
+                for _ in statements {
+                    // A later statement's error is read with the end of the result before it, and kept until asked for.
+                    let Some(columns) = qr.columns() else {
+                        out.error = Some(match qr.next().await {
+                            Err(e) => my_err(e),
+                            Ok(_) => DbError::other("the server sent fewer results than statements"),
+                        });
+                        break;
+                    };
+                    out.done.push(Summary {
+                        rows_affected: columns.is_empty().then(|| qr.affected_rows()),
+                        warnings: u32::from(qr.warnings()),
+                        ..Default::default()
+                    });
+                    loop {
+                        match qr.next().await {
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(e) => {
+                                // Past a result without rows only the next statement's reply is read.
+                                if !columns.is_empty() {
+                                    out.done.pop();
+                                }
+                                out.error = Some(my_err(e));
+                                break;
+                            }
+                        }
+                    }
+                    if out.error.is_some() {
+                        break;
+                    }
+                }
+                let _ = qr.drop_result().await;
+            }
+        }
+        // An error clears the status the statements before it left; DO touches no table, so it can't open a transaction.
+        if out.error.is_some() && !out.done.is_empty() {
+            let _ = self.conn.query_drop("DO 0").await;
+        }
+        if let Some(ok) = self.conn.last_ok_packet() {
+            self.in_tx = ok.status_flags().contains(StatusFlags::SERVER_STATUS_IN_TRANS);
+        }
+        out
+    }
+
     async fn abandon(cancel: MyCancel, qr: QueryResult<'_, 'static, TextProtocol>) -> DbError {
         let _ = cancel.cancel().await;
         let _ = qr.drop_result().await;

@@ -468,6 +468,138 @@ async fn pg_twenty_thousand_inserts_are_fast() {
     db.drop(c).await;
 }
 
+/// 1 CREATE, then single-row INSERTs into `t (id)` of 1..=n; the one at line `bad_at` repeats id 1.
+fn inserts_failing_at(n: u64, bad_at: u64) -> String {
+    let mut s = String::from("CREATE TABLE t (id int PRIMARY KEY);\n");
+    for i in 1..=n {
+        let id = if i + 1 == bad_at { 1 } else { i };
+        s.push_str(&format!("INSERT INTO t VALUES ({id});\n"));
+    }
+    s
+}
+
+#[tokio::test]
+async fn pg_failure_inside_a_pipelined_window_is_its_own_and_rolls_back() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_window").await else { return };
+    let run = import(&mut c, &write("window-pg.sql", inserts_failing_at(200, 120)), ImportOptions::default()).await;
+    let f = failed(&run.outcome);
+    assert_eq!(f.location.as_deref(), Some("window-pg.sql:120"));
+    assert_eq!((f.statement_index, f.statement_line, f.code.as_deref()), (Some(120), Some(120), Some("23505")));
+    assert_eq!(f.statement.as_deref(), Some("INSERT INTO t VALUES (1)"));
+    assert_eq!(f.state, "Rolled back — nothing changed.");
+    assert_eq!(run.outcome.progress.errors, 1, "the statements after it only fail because the transaction aborted");
+    assert_eq!(run.outcome.progress.statements, 120, "the statements after the failure didn't run");
+    assert_eq!(one(&mut c, "SELECT to_regclass('public.t') IS NULL").await, "true");
+    assert!(!c.in_transaction());
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn mysql_failure_inside_a_batch_is_its_own_and_rolls_back_the_rows() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_window").await else { return };
+    let run = import(&mut c, &write("window-my.sql", inserts_failing_at(200, 120)), ImportOptions::default()).await;
+    let f = failed(&run.outcome);
+    assert_eq!(f.location.as_deref(), Some("window-my.sql:120"));
+    assert_eq!((f.statement_index, f.statement_line, f.code.as_deref()), (Some(120), Some(120), Some("1062")));
+    assert_eq!(f.statement.as_deref(), Some("INSERT INTO t VALUES (1)"));
+    assert_eq!(run.outcome.progress.errors, 1);
+    assert_eq!(run.outcome.progress.statements, 120);
+    assert_eq!(one(&mut c, "SELECT COUNT(*) FROM t").await, "0", "the rows before it were in the transaction");
+    assert_eq!(f.hint.as_deref(), Some("Fix it and run again with --from-line 2 to continue."), "nothing after the DDL committed");
+    assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1");
+    db.drop(c).await;
+}
+
+/// Multi-row INSERTs, an UPDATE and a DELETE, so rows affected differ from statements.
+const COUNTS: &str = "CREATE TABLE t (id int PRIMARY KEY, v int);
+INSERT INTO t VALUES (1, 0), (2, 0), (3, 0);
+INSERT INTO t VALUES (4, 0);
+UPDATE t SET v = 1 WHERE id <= 2;
+INSERT INTO t VALUES (5, 0), (6, 0);
+DELETE FROM t WHERE id = 6;
+UPDATE t SET v = 2 WHERE id = 99;
+";
+
+async fn check_counts(conn: &mut Connection, name: &str) {
+    let run = import(conn, &write(name, COUNTS), ImportOptions::default()).await;
+    done(&run.outcome);
+    let p = &run.outcome.progress;
+    assert_eq!((p.statements, p.rows, p.errors), (7, 3 + 1 + 2 + 2 + 1, 0), "each statement's own row count, once");
+    assert_eq!(one(conn, "SELECT COUNT(*) FROM t").await, "5");
+}
+
+#[tokio::test]
+async fn pg_counts_statements_and_rows_exactly() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_counts").await else { return };
+    check_counts(&mut c, "counts-pg.sql").await;
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn mysql_counts_statements_and_rows_exactly() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_counts").await else { return };
+    check_counts(&mut c, "counts-my.sql").await;
+    db.drop(c).await;
+}
+
+/// The SELECTs see every INSERT before them, so their counts prove the order.
+async fn check_results_in_order(conn: &mut Connection, name: &str) {
+    let script = "CREATE TABLE t (id int);
+INSERT INTO t VALUES (1);
+INSERT INTO t VALUES (2);
+SELECT COUNT(*) AS n FROM t;
+INSERT INTO t VALUES (3);
+INSERT INTO t VALUES (4);
+INSERT INTO t VALUES (5);
+SELECT COUNT(*) AS n FROM t;
+INSERT INTO t VALUES (6);
+";
+    let path = write(name, script);
+    let backend = conn.backend();
+    let scan = prescan(|| input::open(&path), backend, ";").unwrap();
+    let mut imp = Importer::new(input::open(&path).unwrap(), Some(scan), backend, ";", "test".into(), ImportOptions::default());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    imp.show_results(Box::new(move |ev| sink.lock().unwrap().push(ev)));
+    loop {
+        match imp.step(conn).await {
+            Step::Finished(o) => {
+                assert_eq!(o.progress.rows, 6, "rows the SELECTs returned aren't rows imported");
+                done(&o);
+                break;
+            }
+            other => assert!(matches!(other, Step::Running), "{other:?}"),
+        }
+    }
+    let shown: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|ev| match ev {
+            ExecEvent::Columns(c) => Some(format!("columns {}", c[0].name)),
+            ExecEvent::Rows(r) => Some(format!("rows {}", r[0][0].display())),
+            ExecEvent::Done(_) => Some("done".into()),
+            ExecEvent::Notice(_) => None,
+        })
+        .collect();
+    assert_eq!(shown, ["columns n", "rows 2", "done", "columns n", "rows 5", "done"]);
+    assert_eq!(one(conn, "SELECT COUNT(*) FROM t").await, "6");
+}
+
+#[tokio::test]
+async fn pg_select_results_reach_the_sink_in_order() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_results").await else { return };
+    check_results_in_order(&mut c, "results-pg.sql").await;
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn mysql_select_results_reach_the_sink_in_order() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_results").await else { return };
+    check_results_in_order(&mut c, "results-my.sql").await;
+    db.drop(c).await;
+}
+
 #[tokio::test]
 async fn pg_cancelled_statement_ends_the_import_with_a_resume_line() {
     let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_cancel").await else { return };
