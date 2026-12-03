@@ -52,7 +52,7 @@ fn expected(src: &[u8], b: Backend) -> Vec<(String, Terminator)> {
     let mut out = Vec::new();
     let (mut seg, mut delimiter, mut in_copy) = (String::new(), ";".to_string(), false);
     for line in text.split_inclusive('\n') {
-        let t = line.trim();
+        let t = line.trim_matches(crate::sql::lexer::is_space);
         if in_copy {
             in_copy = t != "\\.";
         } else if let Some(d) = delimiter_arg(t) {
@@ -92,6 +92,10 @@ fn parity_with_split_on_postgres_snippets() {
         "select 1; /* open comment\n;",
         "select 1;;; ; select 2;\n-- trailing; comment\n",
         "select 1;\r\nselect 2;\r\n",
+        PG_RULE,
+        "select (1 \\g select 2;\nselect (3\n\\g\n",
+        "select 1); select (2;\n3);\nselect (';' ||\n ')' ); select 4;\n",
+        "select 1;\n\u{a0}DELETE FROM nb\u{a0};\n\u{2003};\n",
     ] {
         assert_parity(src, Postgres);
     }
@@ -106,6 +110,8 @@ fn parity_with_split_on_mysql_snippets() {
         "CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW SET NEW.x = 1;\nselect 1;\n",
         "/*!40014 SET FOREIGN_KEY_CHECKS=0 */;\n/*!50001 CREATE VIEW v AS\nSELECT 1; */;\nselect 1;\n",
         "select '\n;\n' ; select @'a;\nb';\n",
+        "UPDATE t SET a=a--1;\nINSERT INTO t VALUES (10);\nselect 1 --\tc;\n;\nselect 2--\n;\nselect 3--",
+        "select (1; select 2);\n",
     ] {
         assert_parity(src, MySql);
     }
@@ -117,9 +123,36 @@ fn parity_with_split_on_sqlite_snippets() {
         "CREATE TRIGGER t AFTER INSERT ON a BEGIN\n  UPDATE b SET x = CASE WHEN 1 THEN 2 END;\n  DELETE FROM c;\nEND;\nselect [a;b] from t;\n",
         "select [open\n;bracket]; select 2;\n",
         "insert into t values ('a;b'), (x'00ff');\nselect 1",
+        "select (1; select 2);\n",
     ] {
         assert_parity(src, Sqlite);
     }
+}
+
+/// pg_get_ruledef / pg_dump output for a rule with two actions.
+const PG_RULE: &str = "CREATE RULE r2 AS\n    ON INSERT TO public.log DO ( UPDATE public.counters SET n = 0;\n DELETE FROM public.cache;\n);\nselect 1;\n";
+
+#[test]
+fn pg_rule_with_several_actions_is_one_statement() {
+    let all = items(format!("{PG_RULE}\\echo after\n").as_bytes(), Postgres);
+    let got = sql(&all);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0].0, PG_RULE[..PG_RULE.find(";\nselect").unwrap()]);
+    assert_eq!(all[2], Item::Meta { text: "\\echo after".into(), line: 6 }, "the statement ended at its `;`");
+}
+
+#[test]
+fn a_no_break_space_at_a_statement_edge_is_sent() {
+    let got = items(b"select 1;\n\xc2\xa0DELETE FROM nb WHERE x = '\xff';\n", MySql);
+    let Item::Sql { text, raw: Some(raw), .. } = &got[1] else { panic!("{got:?}") };
+    assert!(text.starts_with("\u{a0}DELETE"), "{text}");
+    assert_eq!(raw, b"\xc2\xa0DELETE FROM nb WHERE x = '\xff'");
+}
+
+#[test]
+fn mysql_minus_minus_digit_is_not_a_comment() {
+    let got = sql(&items(b"UPDATE t SET a=a--1;\nINSERT INTO t VALUES (10);\n", MySql));
+    assert_eq!(got.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["UPDATE t SET a=a--1", "INSERT INTO t VALUES (10)"]);
 }
 
 #[test]
@@ -413,4 +446,3 @@ fn a_routine_body_ends_at_its_end_not_at_end_of_input() {
     assert_eq!(got[1], Item::Meta { text: "\\echo after".into(), line: 6 }, "the line after END; is at a boundary");
     assert_eq!(got[3], Item::CopyData(b"x;y\n".to_vec()));
 }
-

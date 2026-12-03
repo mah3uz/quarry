@@ -338,6 +338,53 @@ async fn mysql_commits_before_a_client_command_changes_the_connection() {
     db.drop(c).await;
 }
 
+/// The rule exactly as pg_get_ruledef and pg_dump print it: its `;`s are inside parentheses.
+const PG_RULE: &str = "CREATE RULE r2 AS
+    ON INSERT TO public.log DO ( UPDATE public.counters SET n = 0;
+ DELETE FROM public.cache;
+);";
+
+#[tokio::test]
+async fn pg_rule_with_several_actions_loads_whole() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_rule").await else { return };
+    let script = format!(
+        "CREATE TABLE public.log (id int);
+CREATE TABLE public.counters (n int);
+CREATE TABLE public.cache (k int);
+INSERT INTO public.counters VALUES (5);
+INSERT INTO public.cache VALUES (1), (2), (3);
+{PG_RULE}
+"
+    );
+    let run = import(&mut c, &write("rule.sql", script), opts(TxMode::Auto, OnError::Continue)).await;
+    done(&run.outcome);
+    assert_eq!((run.outcome.progress.errors, run.outcome.progress.statements), (0, 6));
+    assert_eq!(one(&mut c, "SELECT count(*) FROM public.cache").await, "3", "no fragment of the rule ran on its own");
+    q(&mut c, "SET search_path = ''").await;
+    assert_eq!(one(&mut c, "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r2'").await, PG_RULE);
+    q(&mut c, "INSERT INTO public.log VALUES (1)").await;
+    assert_eq!(one(&mut c, "SELECT n FROM public.counters").await, "0");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM public.cache").await, "0", "both actions are in the rule");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn mysql_minus_minus_digit_is_arithmetic_and_the_next_statement_stands_alone() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_dashdash").await else { return };
+    let script = "CREATE TABLE d2 (a int PRIMARY KEY);
+INSERT INTO d2 VALUES (1);
+UPDATE d2 SET a=a--1;
+INSERT INTO d2 VALUES (10);
+INSERT INTO d2 VALUES (10);
+";
+    let run = import(&mut c, &write("dashdash-my.sql", script), ImportOptions::default()).await;
+    let lines: Vec<_> = run.seen.iter().map(|s| (s.line, s.sql.as_str())).collect();
+    assert_eq!(lines[2..4], [(3, "UPDATE d2 SET a=a--1"), (4, "INSERT INTO d2 VALUES (10)")]);
+    let f = failed(&run.outcome);
+    assert_eq!((f.statement_line, f.code.as_deref()), (Some(5), Some("1062")), "the duplicate is reported at its line");
+    db.drop(c).await;
+}
+
 #[tokio::test]
 async fn pg_continue_skips_failures_with_savepoints() {
     let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_continue").await else { return };
