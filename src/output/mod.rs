@@ -1,3 +1,4 @@
+pub mod file;
 mod machine;
 pub mod pager;
 pub mod sink;
