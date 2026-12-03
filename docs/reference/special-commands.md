@@ -34,7 +34,7 @@ On SQLite the dot commands (`.tables`, `.schema`, …) work too, and a few MySQL
 | `\! command` | `system` | Run a shell command |
 | `\echo text` | | Print text |
 | `\e [file]` or `query \e` | `\edit` | Edit the last query, a given query, or a file in `$VISUAL` / `$EDITOR`. The text comes back to the prompt. |
-| `\i file` | `source`, `\ir`, `\.`, `.read`, `\include` | Run a file, like `-f`: SQL, plus special commands on their own lines. Stops at the first error, and a `\q` in the file quits. |
+| `\i [options] file` | `source`, `\ir`, `\.`, `.read`, `\include` | Run a file, like `-f`: SQL, plus special commands on their own lines. The file can be gzip or zstd compressed, or a tar archive holding one `.sql` file. Shows progress, asks once if the file holds destructive statements, and stops at the first error; a `\q` in the file quits. Options: `--dry-run`, `--from-line N`, `-1` (`--single-transaction`), `--transaction-size N`, `--no-transaction`, as on the [command line](/reference/cli#running-sql). See [Importing dumps](/guides/scripting#importing-dumps). |
 | `\history [n]` | | Show the last `n` statements (default 20) |
 | `\llm question` | `\ai` | Ask the configured model to write SQL. See [Asking a model for SQL](/guides/ai). |
 | `\theme [name]` | | List themes, or switch to one |

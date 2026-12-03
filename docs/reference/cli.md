@@ -46,9 +46,18 @@ See [TLS and SSH tunnels](/advanced/tls-ssh).
 | Option | Short | Meaning |
 |---|---|---|
 | `--execute SQL` | `-e` | Run SQL (or one special command) and exit. Repeatable. |
-| `--file FILE` | `-f` | Run the SQL in a file and exit |
+| `--file FILE` | `-f` | Run the SQL in a file and exit. The file can be gzip or zstd compressed, or a tar archive holding one `.sql` file. |
 | `--format FORMAT` | `-F` | Output format: `rounded`, `psql`, `csv`, `tsv`, `json`, `markdown`, … See [Output formats](/reference/output-formats). |
 | `--continue-on-error` | | Keep going after a failing statement |
+| `--single-transaction` | `-1` | Run the `-f` or stdin script in one transaction. quarry refuses to start when the script can't run in one: it has its own `BEGIN`/`COMMIT`, or, on MySQL, DDL. |
+| `--transaction-size N` | | Commit the `-f` or stdin script every `N` statements |
+| `--no-transaction` | | Let each statement of the `-f` or stdin script commit on its own |
+| `--dry-run` | | Read the `-f` or stdin script and count its statements by type, without running any |
+| `--from-line N` | | Skip the script's statements before input line `N`, to resume where a failed run stopped |
+
+The last five apply only to a script given with `-f` or piped on stdin; quarry refuses them
+otherwise. The three transaction options exclude each other. See
+[Importing dumps](/guides/scripting#importing-dumps).
 
 See [Scripts, exports and pipes](/guides/scripting).
 
