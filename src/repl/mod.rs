@@ -2,6 +2,7 @@ pub mod editing;
 pub mod highlight;
 mod menu;
 pub mod progress;
+mod transfer;
 pub mod prompt;
 pub mod session;
 pub mod spinner;

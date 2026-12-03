@@ -82,7 +82,7 @@ fn real_main(args: Args, rt: &tokio::runtime::Runtime) -> Result<ExitCode> {
     }
     quarry::icons::set(args.icons.unwrap_or(config.main.icons));
 
-    let batch = !args.execute.is_empty() || args.file.is_some() || !std::io::stdin().is_terminal();
+    let batch = !args.execute.is_empty() || args.file.is_some() || args.dump.is_some() || !std::io::stdin().is_terminal();
     let depth = if args.no_color || (batch && !std::io::stdout().is_terminal()) {
         ColorDepth::None
     } else {
@@ -223,6 +223,17 @@ fn make_session(
 
 fn run_batch(session: &mut Session, args: &Args) -> ExitCode {
     let status = |ok: bool| if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    if let Some(path) = &args.dump {
+        let dump = quarry::special::transfer::DumpArgs {
+            path: Some(path.to_string_lossy().into_owned()),
+            tables: args.dump_table.clone(),
+            schema_only: args.schema_only,
+            data_only: args.data_only,
+            rows_per_insert: args.rows_per_insert.map(Into::into),
+            overwrite: false,
+        };
+        return status(session.dump_cmd(&dump));
+    }
     let mut ok = true;
     for sql in &args.execute {
         let backend = session.conn.backend();

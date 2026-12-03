@@ -62,6 +62,8 @@ pub(super) static COMMANDS: &[CommandSpec] = &[
     cmd(&["\\|", "\\pipe_once"], "\\| command", "Pipe the next result to a shell command.", Output, ALL),
     cmd(&["\\clip"], "query \\clip", "Copy the query (or the last query) to the clipboard.", Output, ALL),
     cmd(&["\\export"], "\\export format file query", "Write a query's full result to a file.", Output, ALL),
+    cmd(&["\\dump"], "\\dump [file] [table …] [--schema-only|--data-only] [--rows-per-insert N]", "Write a SQL script of the database (.gz and .zst compress).", Output, ALL),
+    cmd(&["\\copy"], "\\copy table|(query) from|to 'file' [with (options)]", "Copy between a table and a file, stdin or stdout (client side).", Output, PG),
     cmd(&["\\watch", "watch"], "\\watch [sec] [-c] [query] | query \\watch [sec]", "Re-run a query every sec seconds (-c clears the screen).", Query, ALL),
     cmd(&["\\format"], "\\format [query]", "Pretty-print SQL.", Query, ALL),
     cmd(&["\\explain"], "\\explain [analyze] query", "Show the query plan as a tree.", Query, ALL),

@@ -84,6 +84,8 @@ as SQL, as MySQL users expect.
 | `\\| command` | `\pipe_once` | Pipe the next result to a shell command |
 | `query \clip` | | Copy the query (or the last one) to the clipboard |
 | `\export format file query` | | Write a query's complete result to a file in any format. Never limited by `row_limit`. A name ending in `.gz` or `.zst` is compressed. CSV, TSV, JSON, JSON Lines, HTML and SQL formats stream to the file as rows arrive; table formats (`ascii`, `psql`, `rounded`, ...) size their columns from the whole result, so they hold it in memory. Shows progress, replaces an existing file only when it succeeds, and Ctrl-C leaves no partial file |
+| `\dump [file] [table …] [--schema-only\|--data-only] [--rows-per-insert N] [-o]` | | Write a SQL script of the database from a consistent snapshot, ready to load with quarry or the backend's own client. The file defaults to `<database>.sql`; `.gz` and `.zst` compress. Name tables to dump only those. An existing file asks first in a terminal, otherwise needs `-o`. Shows progress; Ctrl-C leaves no partial file |
+| `\copy table [(columns)] from\|to 'file' [with (options)]` | | Postgres only. psql's client-side `COPY`: `from` streams a file (gzip and zstd are detected) into the table, `to` writes a table or a `(query)` to a file (`.gz` and `.zst` compress). `stdin` and `stdout` stand for the process's own streams; from `stdin` the data ends at a `\.` line or end of input. The options are COPY's own, for example `with (format csv, header)`. Shows progress; Ctrl-C stops the transfer and a copy in is rolled back. On MySQL and SQLite use `\i` and `\export` |
 
 ## Running queries
 

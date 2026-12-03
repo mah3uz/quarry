@@ -242,7 +242,7 @@ fn special_arg(cmd: &str) -> Option<Ctx> {
         "\\f" | "\\fd" => Ctx::Favorites,
         "\\T" | "\\tableformat" | ".mode" => Ctx::TableFormats,
         "\\theme" => Ctx::Themes,
-        "\\i" | "\\ir" | "\\o" | "\\once" | "\\export" | "\\." | "source" | "tee" | ".read" | ".open" | ".output"
+        "\\i" | "\\ir" | "\\o" | "\\once" | "\\export" | "\\dump" | "\\." | "source" | "tee" | ".read" | ".open" | ".output"
         | ".once" | ".load" | ".import" | ".backup" | ".restore" => Ctx::Files,
         _ => return None,
     })

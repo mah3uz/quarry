@@ -49,6 +49,11 @@ See [TLS and SSH tunnels](/advanced/tls-ssh).
 | `--file FILE` | `-f` | Run the SQL in a file and exit |
 | `--format FORMAT` | `-F` | Output format: `rounded`, `psql`, `csv`, `tsv`, `json`, `markdown`, … See [Output formats](/reference/output-formats). |
 | `--continue-on-error` | | Keep going after a failing statement |
+| `--dump FILE` | | Write a SQL script of the database to `FILE` and exit; `-` is stdout (never compressed), `.gz` and `.zst` compress. Refuses to replace an existing file (use `\dump -o` through `-e` for that). Silent on success unless stderr is a terminal; exits non-zero on failure |
+| `--dump-table TABLE` | | With `--dump`, dump only this table. Repeatable |
+| `--schema-only` | | With `--dump`, write no rows |
+| `--data-only` | | With `--dump`, write no schema |
+| `--rows-per-insert N` | | With `--dump`, rows per `INSERT` statement (default 500) |
 
 See [Scripts, exports and pipes](/guides/scripting).
 
