@@ -14,8 +14,8 @@ pub enum Item {
     /// valid UTF-8 (`text` is then exact); otherwise it holds the statement's bytes exactly as
     /// read (mysqldump writes binary columns raw) and `text` has U+FFFD for each invalid byte.
     Sql { text: String, raw: Option<Vec<u8>>, line: u64, terminator: Terminator },
-    /// A client command on its own line at a statement boundary (`\echo`, `\c db`, `.read f`,
-    /// `use db`). `DELIMITER` is handled by the reader and not returned.
+    /// A client command on its own line at a statement boundary (`\echo`, `\c db`, `.read f`); a
+    /// bare `use db` stays SQL. `DELIMITER` is handled by the reader and not returned.
     Meta { text: String, line: u64 },
     /// Data lines that follow `COPY … FROM stdin;` (Postgres), each ending in `\n`, batched.
     CopyData(Vec<u8>),
