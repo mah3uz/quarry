@@ -13,8 +13,8 @@ const PROGRESS_ROWS: u64 = 10_000;
 
 const PREAMBLE: &str = "\
 -- Not included: ownership, privileges, roles, publications, subscriptions, large objects, and object kinds
--- other than schemas, extensions, enum/domain/composite types, sequences, functions, procedures, tables,
--- views, materialized views, constraints, indexes, triggers, rules, policies and comments.
+-- other than schemas, extensions, enum/domain/composite/range types, sequences, functions, procedures,
+-- aggregates, tables, views, materialized views, constraints, indexes, triggers, rules, policies and comments.
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -75,7 +75,9 @@ UNION ALL SELECT 'pg_policy'::regclass::oid, p.oid, 'pg_class'::regclass::oid, p
   FROM pg_policy p WHERE p.oid >= 16384
 UNION ALL SELECT d.classid, d.objid, d.refclassid, d.refobjid, false FROM pg_depend d
   WHERE d.objid >= 16384
-    AND (d.deptype = 'e' OR (d.deptype = 'i' AND d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass))";
+    AND (d.deptype = 'e' OR (d.deptype = 'i' AND (
+         (d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass)
+         OR (d.classid IN ('pg_type'::regclass, 'pg_proc'::regclass) AND d.refclassid = 'pg_type'::regclass))))";
 
 const DEPENDS: &str =
     "SELECT classid, objid, refclassid, refobjid FROM pg_depend WHERE deptype = 'n' AND objid >= 16384 AND refobjid >= 16384";
@@ -93,9 +95,14 @@ fn identities_sql() -> String {
 fn columns_sql() -> String {
     format!(
         "SELECT a.attrelid, a.attnum::int4, quote_ident(a.attname),
-                format_type(a.atttypid, a.atttypmod) || {}, a.attnotnull, a.attidentity::text, a.attgenerated::text,
-                pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum)
-         FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                format_type(a.atttypid, a.atttypmod) || {},
+                a.attnotnull AND (a.attislocal OR c.relispartition OR NOT EXISTS (
+                    SELECT 1 FROM pg_inherits h JOIN pg_attribute pa ON pa.attrelid = h.inhparent AND pa.attname = a.attname
+                    WHERE h.inhrelid = a.attrelid AND pa.attnotnull)),
+                a.attidentity::text, a.attgenerated::text,
+                pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum), a.attislocal OR c.relispartition
+         FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+              LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
          WHERE a.attrelid = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attrelid, a.attnum",
         collate("a.attcollation", "a.atttypid")
     )
@@ -103,7 +110,7 @@ fn columns_sql() -> String {
 
 const CONSTRAINTS: &str = "\
 SELECT k.conrelid, k.contype::text, k.conname::text, quote_ident(k.conname), pg_get_constraintdef(k.oid), k.convalidated,
-       k.confrelid
+       k.confrelid, k.conislocal, k.conparentid <> 0
 FROM pg_constraint k WHERE k.conrelid = ANY($1) AND k.contype IN ('c', 'p', 'u', 'x', 'f')";
 
 /// Post-data objects other than constraints: (relation, rank, name, statement).
@@ -112,15 +119,21 @@ SELECT i.indrelid, 1, c.relname::text, pg_get_indexdef(i.indexrelid) || ';'
   FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
   WHERE i.indrelid = ANY($1) AND i.indisvalid AND NOT EXISTS (
     SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid AND k.conrelid = i.indrelid AND k.contype IN ('p', 'u', 'x'))
-UNION ALL SELECT r.ev_class, 3, r.rulename::text, pg_get_ruledef(r.oid)
+UNION ALL SELECT ci.indrelid, 2, c.relname::text, 'ALTER INDEX ' || quote_ident(pn.nspname) || '.' || quote_ident(pc.relname)
+    || ' ATTACH PARTITION ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ';'
+  FROM pg_inherits h JOIN pg_index ci ON ci.indexrelid = h.inhrelid JOIN pg_index pi ON pi.indexrelid = h.inhparent
+       JOIN pg_class c ON c.oid = ci.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_class pc ON pc.oid = pi.indexrelid JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+  WHERE ci.indrelid = ANY($1) AND pi.indrelid = ANY($1) AND ci.indisvalid AND pi.indisvalid
+UNION ALL SELECT r.ev_class, 4, r.rulename::text, pg_get_ruledef(r.oid)
   FROM pg_rewrite r WHERE r.ev_class = ANY($1) AND r.rulename <> '_RETURN'
-UNION ALL SELECT g.tgrelid, 4, g.tgname::text, pg_get_triggerdef(g.oid) || ';' || coalesce(
+UNION ALL SELECT g.tgrelid, 5, g.tgname::text, pg_get_triggerdef(g.oid) || ';' || coalesce(
     chr(10) || 'ALTER TABLE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' '
     || CASE g.tgenabled WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'A' THEN 'ENABLE ALWAYS' END
     || ' TRIGGER ' || quote_ident(g.tgname) || ';', '')
   FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE g.tgrelid = ANY($1) AND NOT g.tgisinternal
-UNION ALL SELECT p.polrelid, 7, p.polname::text,
+  WHERE g.tgrelid = ANY($1) AND NOT g.tgisinternal AND g.tgparentid = 0
+UNION ALL SELECT p.polrelid, 8, p.polname::text,
     'CREATE POLICY ' || quote_ident(p.polname) || ' ON ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname)
     || CASE WHEN p.polpermissive THEN '' ELSE ' AS RESTRICTIVE' END
     || ' FOR ' || CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE' ELSE 'ALL' END
@@ -131,8 +144,8 @@ UNION ALL SELECT p.polrelid, 7, p.polname::text,
   FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE p.polrelid = ANY($1)";
 
-const POST_LABELS: [&str; 8] =
-    ["CONSTRAINT", "INDEX", "CHECK CONSTRAINT", "RULE", "TRIGGER", "FK CONSTRAINT", "ROW SECURITY", "POLICY"];
+const POST_LABELS: [&str; 9] =
+    ["CONSTRAINT", "INDEX", "INDEX ATTACH", "CHECK CONSTRAINT", "RULE", "TRIGGER", "FK CONSTRAINT", "ROW SECURITY", "POLICY"];
 
 fn not_member(class: &str, oid: &str) -> String {
     format!("NOT EXISTS (SELECT 1 FROM pg_depend dx WHERE dx.classid = '{class}'::regclass AND dx.objid = {oid} AND dx.deptype = 'e')")
@@ -146,8 +159,17 @@ fn collate(coll: &str, typ: &str) -> String {
     )
 }
 
+fn regproc(col: &str) -> String {
+    format!("nullif({col}::oid, 0)::regproc::text")
+}
+
+fn modify(col: &str) -> String {
+    format!("CASE {col} WHEN 'r' THEN 'READ_ONLY' WHEN 's' THEN 'SHAREABLE' ELSE 'READ_WRITE' END")
+}
+
 /// Every object the dump can create, one row each with the same columns: catalog, oid, kind, schema,
-/// name, quoted name, why it can't be dumped, DDL, comment, COMMENT ON keyword, then relation flags.
+/// name, quoted name, why it can't be dumped, DDL, comment, COMMENT ON keyword, then relation flags, partition
+/// key, INHERITS clause, partition parent and bound.
 fn nodes_sql() -> String {
     let qt = "quote_ident(n.nspname) || '.' || quote_ident(t.typname)";
     let qc = "quote_ident(n.nspname) || '.' || quote_ident(c.relname)";
@@ -157,17 +179,18 @@ fn nodes_sql() -> String {
         "SELECT 'pg_namespace'::regclass::oid, n.oid, 'schema', n.nspname::text, n.nspname::text, quote_ident(n.nspname),
                 NULL::text, CASE WHEN n.nspname <> 'public' THEN 'CREATE SCHEMA ' || quote_ident(n.nspname) END,
                 CASE WHEN n.nspname <> 'public' THEN obj_description(n.oid, 'pg_namespace') END, 'SCHEMA',
-                false, false, false, false, NULL::oid, NULL::text
+                false, false, false, false, NULL::oid, NULL::text, NULL::text, NULL::text, NULL::oid, NULL::text
          FROM pg_namespace n WHERE {USER_NS} AND {ns_member}
          UNION ALL
          SELECT 'pg_extension'::regclass::oid, x.oid, 'extension', n.nspname::text, x.extname::text, quote_ident(x.extname),
                 NULL, 'CREATE EXTENSION IF NOT EXISTS ' || quote_ident(x.extname) || ' WITH SCHEMA ' || quote_ident(n.nspname),
-                NULL, 'EXTENSION', false, false, false, false, NULL, NULL
+                NULL, 'EXTENSION', false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL
          FROM pg_extension x JOIN pg_namespace n ON n.oid = x.extnamespace WHERE x.oid >= 16384
          UNION ALL
          SELECT 'pg_type'::regclass::oid, t.oid, 'type', n.nspname::text, t.typname::text, {qt},
-                CASE WHEN t.typtype IN ('r', 'm') THEN 'range types are not supported'
-                     WHEN t.typtype NOT IN ('e', 'd', 'c') THEN 'base types and pseudo-types are not supported' END,
+                CASE WHEN EXISTS (SELECT 1 FROM pg_range r WHERE r.rngtypid = t.oid AND r.rngcanonical <> 0)
+                     THEN 'range types with a canonical function are not supported'
+                     WHEN t.typtype NOT IN ('e', 'd', 'c', 'r') THEN 'base types and pseudo-types are not supported' END,
                 CASE t.typtype
                 WHEN 'e' THEN 'CREATE TYPE ' || {qt} || ' AS ENUM (' || coalesce((
                     SELECT string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder)
@@ -183,28 +206,66 @@ fn nodes_sql() -> String {
                     || coalesce((SELECT string_agg(' CONSTRAINT ' || quote_ident(k.conname) || ' ' || pg_get_constraintdef(k.oid),
                                                    '' ORDER BY k.conname)
                                  FROM pg_constraint k WHERE k.contypid = t.oid), '')
+                WHEN 'r' THEN (SELECT 'CREATE TYPE ' || {qt} || ' AS RANGE (' || chr(10) || concat_ws(',' || chr(10),
+                    '    subtype = ' || format_type(r.rngsubtype, NULL),
+                    '    multirange_type_name = ' || (SELECT quote_ident(mn.nspname) || '.' || quote_ident(m.typname)
+                        FROM pg_type m JOIN pg_namespace mn ON mn.oid = m.typnamespace WHERE m.oid = r.rngmultitypid),
+                    '    subtype_opclass = ' || (SELECT quote_ident(on_.nspname) || '.' || quote_ident(oc.opcname)
+                        FROM pg_opclass oc JOIN pg_namespace on_ ON on_.oid = oc.opcnamespace
+                        WHERE oc.oid = r.rngsubopc AND NOT oc.opcdefault),
+                    '    collation = ' || (SELECT quote_ident(cn.nspname) || '.' || quote_ident(co.collname)
+                        FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace
+                        WHERE co.oid = r.rngcollation AND co.oid <> (SELECT ct.typcollation FROM pg_type ct WHERE ct.oid = r.rngsubtype)),
+                    '    subtype_diff = ' || {subdiff}) || chr(10) || ')'
+                    FROM pg_range r WHERE r.rngtypid = t.oid)
                 END,
                 obj_description(t.oid, 'pg_type'), CASE WHEN t.typtype = 'd' THEN 'DOMAIN' ELSE 'TYPE' END,
-                false, false, false, false, NULL, NULL
+                false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL
          FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
-         WHERE {USER_NS} AND {type_member} AND NOT EXISTS (SELECT 1 FROM pg_type e WHERE e.typarray = t.oid)
+         WHERE {USER_NS} AND {type_member} AND t.typtype <> 'm' AND NOT EXISTS (SELECT 1 FROM pg_type e WHERE e.typarray = t.oid)
            AND (t.typrelid = 0 OR (SELECT c.relkind FROM pg_class c WHERE c.oid = t.typrelid) = 'c')
          UNION ALL
          SELECT 'pg_proc'::regclass::oid, p.oid, 'function', n.nspname::text, p.proname::text,
-                quote_ident(n.nspname) || '.' || quote_ident(p.proname) || '(' || pg_get_function_identity_arguments(p.oid) || ')',
-                CASE WHEN p.prokind = 'a' THEN 'aggregates are not supported' END,
-                CASE WHEN p.prokind <> 'a' THEN pg_get_functiondef(p.oid) END,
-                obj_description(p.oid, 'pg_proc'), CASE WHEN p.prokind = 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END,
-                false, false, false, false, NULL, NULL
+                quote_ident(n.nspname) || '.' || quote_ident(p.proname) || '('
+                    || CASE WHEN p.prokind = 'a' AND p.pronargs = 0 THEN '*' ELSE pg_get_function_identity_arguments(p.oid) END || ')',
+                NULL,
+                CASE WHEN p.prokind = 'a' THEN (SELECT 'CREATE AGGREGATE ' || quote_ident(n.nspname) || '.' || quote_ident(p.proname)
+                    || '(' || CASE WHEN p.pronargs = 0 THEN '*' ELSE pg_get_function_arguments(p.oid) END || ') ('
+                    || chr(10) || concat_ws(',' || chr(10),
+                        '    SFUNC = ' || a.aggtransfn::regproc::text,
+                        '    STYPE = ' || format_type(a.aggtranstype, NULL),
+                        '    SSPACE = ' || nullif(a.aggtransspace, 0),
+                        '    FINALFUNC = ' || {finalfn},
+                        CASE WHEN a.aggfinalextra THEN '    FINALFUNC_EXTRA' END,
+                        CASE WHEN a.aggfinalfn <> 0 THEN '    FINALFUNC_MODIFY = ' || {finalmodify} END,
+                        '    COMBINEFUNC = ' || {combinefn},
+                        '    SERIALFUNC = ' || {serialfn},
+                        '    DESERIALFUNC = ' || {deserialfn},
+                        '    INITCOND = ' || quote_literal(a.agginitval),
+                        '    MSFUNC = ' || {mtransfn},
+                        '    MINVFUNC = ' || {minvtransfn},
+                        '    MSTYPE = ' || CASE WHEN a.aggmtranstype <> 0 THEN format_type(a.aggmtranstype, NULL) END,
+                        '    MSSPACE = ' || nullif(a.aggmtransspace, 0),
+                        '    MFINALFUNC = ' || {mfinalfn},
+                        CASE WHEN a.aggmfinalextra THEN '    MFINALFUNC_EXTRA' END,
+                        CASE WHEN a.aggmfinalfn <> 0 THEN '    MFINALFUNC_MODIFY = ' || {mfinalmodify} END,
+                        '    MINITCOND = ' || quote_literal(a.aggminitval),
+                        '    SORTOP = ' || (SELECT 'OPERATOR(' || quote_ident(o_n.nspname) || '.' || o.oprname || ')'
+                            FROM pg_operator o JOIN pg_namespace o_n ON o_n.oid = o.oprnamespace WHERE o.oid = a.aggsortop),
+                        CASE WHEN a.aggkind = 'h' THEN '    HYPOTHETICAL' END,
+                        '    PARALLEL = ' || CASE p.proparallel WHEN 's' THEN 'SAFE' WHEN 'r' THEN 'RESTRICTED' END)
+                    || chr(10) || ')' FROM pg_aggregate a WHERE a.aggfnoid = p.oid)
+                ELSE pg_get_functiondef(p.oid) END,
+                obj_description(p.oid, 'pg_proc'), CASE p.prokind WHEN 'p' THEN 'PROCEDURE' WHEN 'a' THEN 'AGGREGATE' ELSE 'FUNCTION' END,
+                false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL
          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE {USER_NS} AND {proc_member}
+           AND NOT EXISTS (SELECT 1 FROM pg_depend di WHERE di.classid = 'pg_proc'::regclass AND di.objid = p.oid AND di.deptype = 'i')
          UNION ALL
          SELECT 'pg_class'::regclass::oid, c.oid,
                 CASE c.relkind WHEN 'S' THEN 'sequence' WHEN 'v' THEN 'view' WHEN 'm' THEN 'matview' ELSE 'table' END,
                 n.nspname::text, c.relname::text, {qc},
-                CASE WHEN c.relkind = 'p' OR c.relispartition THEN 'partitioned tables are not supported'
-                     WHEN c.relkind = 'f' THEN 'foreign tables are not supported'
+                CASE WHEN c.relkind = 'f' THEN 'foreign tables are not supported'
                      WHEN c.reloftype <> 0 THEN 'typed tables are not supported'
-                     WHEN EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid) THEN 'table inheritance is not supported'
                 END,
                 CASE c.relkind
                 WHEN 'S' THEN (SELECT 'CREATE SEQUENCE ' || {qc} || ' AS ' || format_type(s.seqtypid, NULL) || {SEQ_OPTIONS}
@@ -214,7 +275,14 @@ fn nodes_sql() -> String {
                 END,
                 obj_description(c.oid, 'pg_class'),
                 CASE c.relkind WHEN 'S' THEN 'SEQUENCE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'TABLE' END,
-                c.relpersistence = 'u', c.relispopulated, c.relrowsecurity, c.relforcerowsecurity, o.refobjid, quote_ident(oa.attname)
+                c.relpersistence = 'u', c.relispopulated, c.relrowsecurity, c.relforcerowsecurity, o.refobjid, quote_ident(oa.attname),
+                CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END,
+                CASE WHEN NOT c.relispartition THEN (
+                    SELECT 'INHERITS (' || string_agg(quote_ident(pn.nspname) || '.' || quote_ident(pc.relname), ', ' ORDER BY h.inhseqno) || ')'
+                    FROM pg_inherits h JOIN pg_class pc ON pc.oid = h.inhparent JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+                    WHERE h.inhrelid = c.oid) END,
+                CASE WHEN c.relispartition THEN (SELECT h.inhparent FROM pg_inherits h WHERE h.inhrelid = c.oid) END,
+                pg_get_expr(c.relpartbound, c.oid)
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
               LEFT JOIN pg_depend o ON c.relkind = 'S' AND o.classid = 'pg_class'::regclass AND o.objid = c.oid
                    AND o.refclassid = 'pg_class'::regclass AND o.refobjsubid > 0 AND o.deptype = 'a'
@@ -227,6 +295,16 @@ fn nodes_sql() -> String {
         proc_member = not_member("pg_proc", "p.oid"),
         class_member = not_member("pg_class", "c.oid"),
         attr_coll = collate("a.attcollation", "a.atttypid"),
+        subdiff = regproc("r.rngsubdiff"),
+        finalfn = regproc("a.aggfinalfn"),
+        combinefn = regproc("a.aggcombinefn"),
+        serialfn = regproc("a.aggserialfn"),
+        deserialfn = regproc("a.aggdeserialfn"),
+        mtransfn = regproc("a.aggmtransfn"),
+        minvtransfn = regproc("a.aggminvtransfn"),
+        mfinalfn = regproc("a.aggmfinalfn"),
+        finalmodify = modify("a.aggfinalmodify"),
+        mfinalmodify = modify("a.aggmfinalmodify"),
         dom_coll = collate("t.typcollation", "t.typbasetype"),
     )
 }
@@ -266,6 +344,10 @@ struct Node {
     rls: bool,
     force_rls: bool,
     owned_by: Option<(u32, String)>,
+    partition_key: Option<String>,
+    inherits: Option<String>,
+    /// The partitioned table this one is a partition of, and its bound.
+    partition_of: Option<(u32, String)>,
 }
 
 impl Node {
@@ -283,6 +365,8 @@ struct Col {
     generated: String,
     default: Option<String>,
     comment: Option<String>,
+    /// False for a column an inheritance child gets from its parents; a partition's columns are all its own.
+    local: bool,
 }
 
 struct Constraint {
@@ -293,6 +377,8 @@ struct Constraint {
     def: String,
     validated: bool,
     references: u32,
+    local: bool,
+    cloned: bool,
 }
 
 struct Post {
@@ -344,6 +430,9 @@ impl Catalog {
                 rls: r.get(12),
                 force_rls: r.get(13),
                 owned_by: owner.zip(r.get(15)),
+                partition_key: r.get(16),
+                inherits: r.get(17),
+                partition_of: r.get::<_, Option<u32>>(18).zip(r.get(19)),
             });
         }
         let index: HashMap<Key, usize> = nodes.iter().enumerate().map(|(i, n)| (n.key, i)).collect();
@@ -415,14 +504,29 @@ impl Catalog {
         for &(a, b) in self.order_edges.iter().chain(&self.extra_edges) {
             needs.entry(a).or_default().push(b);
         }
+        let mut partitions: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            if let Some((parent, _)) = &n.partition_of {
+                partitions.entry(*parent).or_default().push(i);
+            }
+        }
         let mut stack = Vec::new();
         for w in wanted {
-            stack.push(self.find(w, search_path, db)?);
+            stack.push((self.find(w, search_path, db)?, true));
         }
-        while let Some(i) = stack.pop() {
+        let mut expanded = vec![false; self.nodes.len()];
+        while let Some((i, expand)) = stack.pop() {
             if !chosen[i] {
                 chosen[i] = true;
-                stack.extend(needs.get(&i).into_iter().flatten());
+                stack.extend(needs.get(&i).into_iter().flatten().map(|&j| (j, true)));
+                // A partition needs its parent to attach to, not the parent's other partitions.
+                if let Some(&p) = self.nodes[i].partition_of.as_ref().and_then(|(p, _)| self.relations.get(p)) {
+                    stack.push((p, false));
+                }
+            }
+            if expand && !expanded[i] {
+                expanded[i] = true;
+                stack.extend(partitions.get(&self.nodes[i].key.1).into_iter().flatten().map(|&c| (c, true)));
             }
         }
         let mut list: Vec<usize> = (0..self.nodes.len()).filter(|&i| chosen[i]).collect();
@@ -501,6 +605,7 @@ pub async fn dump(
             generated: r.get(6),
             default: r.get(7),
             comment: r.get(8),
+            local: r.get(9),
         });
     }
     let constraints: Vec<Constraint> = pg
@@ -515,6 +620,8 @@ pub async fn dump(
             def: r.get(4),
             validated: r.get(5),
             references: r.get(6),
+            local: r.get(7),
+            cloned: r.get(8),
         })
         .collect();
     let post = post_data(&cat, &tables, &constraints, pg.rows(POST, &p).await?);
@@ -536,6 +643,15 @@ pub async fn dump(
                 d.w(format!("ALTER SEQUENCE {} OWNED BY {}.{col};\n\n", n.qname, cat.nodes[t].qname))?;
             }
         }
+        for &i in &order {
+            let n = &cat.nodes[i];
+            if let Some((parent, bound)) = &n.partition_of
+                && let Some(&p) = cat.relations.get(parent)
+            {
+                d.banner(n, "TABLE ATTACH")?;
+                d.w(format!("ALTER TABLE ONLY {} ATTACH PARTITION {} {bound};\n\n", cat.nodes[p].qname, n.qname))?;
+            }
+        }
     }
     if !opts.schema_only {
         d.data(&cat, &tables, &columns, &constraints, opts.data_only).await?;
@@ -548,7 +664,7 @@ pub async fn dump(
             (d.progress)(name.trim_end(), d.summary.rows);
             let label = POST_LABELS[item.rank];
             d.w(format!("--\n-- Name: {}; Type: {label}\n--\n\n{}\n\n", one_line(name.trim_end()), item.sql))?;
-            if label != "ROW SECURITY" {
+            if label != "ROW SECURITY" && label != "INDEX ATTACH" {
                 d.summary.other_objects += 1;
             }
         }
@@ -570,12 +686,14 @@ fn post_data(cat: &Catalog, tables: &[usize], constraints: &[Constraint], rows: 
     for k in constraints {
         let rank = match k.kind.as_str() {
             "p" | "u" | "x" => 0,
-            "c" if !k.validated => 2,
-            "f" => 5,
+            "c" if !k.validated && k.local => 3,
+            "f" if !k.cloned => 6,
             _ => continue,
         };
         if let Some(i) = rel(k.rel) {
-            let sql = format!("ALTER TABLE ONLY {}\n    ADD CONSTRAINT {} {};", cat.nodes[i].qname, k.name, k.def);
+            // Children get a check from their parent, and partitions an FK from their partitioned table.
+            let only = if k.kind == "c" || (k.kind == "f" && cat.nodes[i].partition_key.is_some()) { "" } else { "ONLY " };
+            let sql = format!("ALTER TABLE {only}{}\n    ADD CONSTRAINT {} {};", cat.nodes[i].qname, k.name, k.def);
             post.push(Post { rank, rel: i, name: k.raw_name.clone(), sql });
         }
     }
@@ -590,7 +708,7 @@ fn post_data(cat: &Catalog, tables: &[usize], constraints: &[Constraint], rows: 
         if cat.nodes[i].force_rls {
             sql += &format!("\nALTER TABLE {q} FORCE ROW LEVEL SECURITY;");
         }
-        post.push(Post { rank: 6, rel: i, name: String::new(), sql });
+        post.push(Post { rank: 7, rel: i, name: String::new(), sql });
     }
     post.sort_by(|a, b| {
         let (na, nb) = (&cat.nodes[a.rel], &cat.nodes[b.rel]);
@@ -651,11 +769,22 @@ impl Dumper<'_> {
     }
 
     fn create_table(&self, cat: &Catalog, n: &Node, cols: &[Col], constraints: &[Constraint]) -> String {
+        let partition = n.partition_of.is_some();
         let mut lines = Vec::new();
-        for c in cols {
+        let mut alters = String::new();
+        for c in cols.iter().filter(|c| !c.local) {
+            if c.not_null {
+                alters += &format!(";\nALTER TABLE ONLY {} ALTER COLUMN {} SET NOT NULL", n.qname, c.name);
+            }
+            if let ("", "", Some(d)) = (c.identity.as_str(), c.generated.as_str(), &c.default) {
+                alters += &format!(";\nALTER TABLE ONLY {} ALTER COLUMN {} SET DEFAULT {d}", n.qname, c.name);
+            }
+        }
+        for c in cols.iter().filter(|c| c.local) {
             let mut line = format!("    {} {}", c.name, c.typ);
             match (c.identity.as_str(), c.generated.as_str(), &c.default) {
-                (id @ ("a" | "d"), _, _) => {
+                // A partition uses the identity sequence of its partitioned table.
+                (id @ ("a" | "d"), _, _) if !partition => {
                     let how = if id == "a" { "ALWAYS" } else { "BY DEFAULT" };
                     line += &format!(" GENERATED {how} AS IDENTITY");
                     if let Some((_, opts)) = cat.identities.get(&(n.key.1, c.attnum)) {
@@ -672,11 +801,13 @@ impl Dumper<'_> {
             }
             lines.push(line);
         }
-        for k in constraints.iter().filter(|k| k.rel == n.key.1 && k.kind == "c" && k.validated) {
+        for k in constraints.iter().filter(|k| k.rel == n.key.1 && k.kind == "c" && k.validated && (k.local || partition)) {
             lines.push(format!("    CONSTRAINT {} {}", k.name, k.def));
         }
         let unlogged = if n.unlogged { "UNLOGGED " } else { "" };
-        format!("CREATE {unlogged}TABLE {} (\n{}\n)", n.qname, lines.join(",\n"))
+        let inherits = n.inherits.as_ref().map(|s| format!("\n{s}")).unwrap_or_default();
+        let key = n.partition_key.as_ref().map(|s| format!("\nPARTITION BY {s}")).unwrap_or_default();
+        format!("CREATE {unlogged}TABLE {} (\n{}\n){inherits}{key}{alters}", n.qname, lines.join(",\n"))
     }
 
     async fn data(
@@ -692,7 +823,7 @@ impl Dumper<'_> {
             .filter(|k| k.kind == "f" && k.rel != k.references)
             .filter_map(|k| Some((*cat.relations.get(&k.rel)?, *cat.relations.get(&k.references)?)))
             .collect();
-        let mut sorted = tables.to_vec();
+        let mut sorted: Vec<usize> = tables.iter().copied().filter(|&i| cat.nodes[i].partition_key.is_none()).collect();
         sorted.sort_by(|&a, &b| cat.sort_key(a).cmp(&cat.sort_key(b)));
         let (mut order, stuck) = topo(&sorted, &fks);
         if data_only && !stuck.is_empty() {
