@@ -368,7 +368,7 @@ impl TransferForm {
         };
         let place = super::jobs::home_relative(&target);
         let room = (vw as usize).saturating_sub(how.width() + 3);
-        buf.set_string(vx, y, format!("{} · {how}", shorten(&place, room)), quiet);
+        buf.set_string(vx, y, format!("{} · {how}", shorten_left(&place, room)), quiet);
         y += 1;
         if self.is_dump() {
             y = self.render_dump(buf, theme, (x, vx, vw), y, &mut cursor);
@@ -582,6 +582,21 @@ fn shorten(s: &str, width: usize) -> String {
     }
     out.push('…');
     out
+}
+
+/// `…/exports/orders.csv`: a path keeps its file name when it is too long.
+fn shorten_left(s: &str, width: usize) -> String {
+    if s.width() <= width {
+        return s.to_string();
+    }
+    let mut tail: Vec<char> = Vec::new();
+    for c in s.chars().rev() {
+        if tail.iter().collect::<String>().width() + c.to_string().width() + 1 > width {
+            break;
+        }
+        tail.push(c);
+    }
+    std::iter::once('…').chain(tail.into_iter().rev()).collect()
 }
 
 /// Completes a typed path as far as it is unambiguous; `None` when there is nothing to add.
