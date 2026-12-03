@@ -12,6 +12,7 @@ use crate::db::{DbError, DbResult};
 /// mysqldump's default net_buffer_length: an extended INSERT is cut before it reaches this size.
 const NET_BUFFER: usize = 1024 * 1024 - 1025;
 const PROGRESS_ROWS: u64 = 10_000;
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 const HEADER: &str = "\
 /*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
@@ -24,6 +25,7 @@ const HEADER: &str = "\
 /*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
 /*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
 /*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;
+
 ";
 
 const FOOTER: &str = "\
@@ -407,7 +409,7 @@ fn push_value(buf: &mut Vec<u8>, v: Option<MyValue>, kind: Kind) {
         Kind::Binary if !bytes.is_empty() => {
             buf.extend_from_slice(b"0x");
             for b in &bytes {
-                buf.extend_from_slice(format!("{b:02X}").as_bytes());
+                buf.extend_from_slice(&[HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]);
             }
         }
         _ => push_literal(buf, &bytes),
