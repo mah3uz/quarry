@@ -672,13 +672,13 @@ mod tests {
         let o = outcome(TransferKind::Export, OutcomeKind::Done { objects: None, transactions: None });
         let (level, text) = notice(&o, Some(86_016));
         assert_eq!(level, Level::Success);
-        assert_eq!(text, "Exported 2,400 rows · 84.0 kB · 1.2s → ~/orders.csv.gz");
+        assert_eq!(text, "Exported 2,400 rows · 84.0 kB · 1.25 s → ~/orders.csv.gz");
     }
 
     #[test]
     fn a_dump_notice_counts_its_objects() {
         let o = outcome(TransferKind::Dump, OutcomeKind::Done { objects: Some("3 tables · 1 view".into()), transactions: None });
-        assert_eq!(notice(&o, Some(10)).1, "Dumped 2,400 rows · 3 tables · 1 view · 10 B · 1.2s → ~/orders.csv.gz");
+        assert_eq!(notice(&o, Some(10)).1, "Dumped 2,400 rows · 3 tables · 1 view · 10 B · 1.25 s → ~/orders.csv.gz");
     }
 
     #[test]
@@ -738,7 +738,7 @@ mod tests {
     #[test]
     fn import_notices_name_where_it_failed_and_what_the_database_holds() {
         let done = import_outcome(OutcomeKind::Done { objects: Some("3 tables".into()), transactions: Some("1 transaction".into()) });
-        assert_eq!(notice(&done, None), (Level::Success, "Imported 2,400 rows · 3 tables · 1.2s → postgres@local/shop".into()));
+        assert_eq!(notice(&done, None), (Level::Success, "Imported 2,400 rows · 3 tables · 1.25 s → postgres@local/shop".into()));
         let f = Failure {
             location: Some("shop.sql.gz:23".into()),
             statement_index: Some(4),
@@ -762,7 +762,7 @@ mod tests {
     fn skipped_statements_make_the_import_notice_a_warning() {
         let mut o = import_outcome(OutcomeKind::Done { objects: None, transactions: Some("1 transaction · failed at line 9".into()) });
         o.progress.errors = 1;
-        assert_eq!(notice(&o, None), (Level::Warning, "Imported 2,400 rows · 1 skipped · 1.2s → postgres@local/shop".into()));
+        assert_eq!(notice(&o, None), (Level::Warning, "Imported 2,400 rows · 1 skipped · 1.25 s → postgres@local/shop".into()));
     }
 
     #[test]
@@ -787,5 +787,88 @@ mod tests {
         let s = DumpSummary { tables: 2, views: 0, other_objects: 1, rows: 9 };
         assert_eq!(objects(&s).as_deref(), Some("2 tables · 1 other object"));
         assert_eq!(objects(&DumpSummary::default()), None);
+    }
+
+    /// A job finishing in milliseconds must not read "0.0s", as if it had done nothing.
+    #[test]
+    fn a_fast_job_says_how_fast() {
+        let mut o = outcome(TransferKind::Export, OutcomeKind::Done { objects: None, transactions: None });
+        o.elapsed = Duration::from_micros(3_200);
+        assert_eq!(notice(&o, Some(10)).1, "Exported 2,400 rows · 10 B · 3.2 ms → ~/orders.csv.gz");
+    }
+
+    fn import_failure() -> Outcome {
+        import_outcome(OutcomeKind::Failed(Failure {
+            location: Some("shop_clean.sql:3".into()),
+            statement_index: Some(2),
+            code: Some("2BP01".into()),
+            message: "cannot drop table customers because other objects depend on it".into(),
+            statement: Some("DROP TABLE customers".into()),
+            statement_line: Some(3),
+            state: "Rolled back — nothing changed.".into(),
+            hint: Some("Fix it and run the file again.".into()),
+        }))
+    }
+
+    /// The toast is cut at 70 columns; the details keep the cause, the statement, the state and the hint.
+    #[test]
+    fn failure_details_keep_everything_the_toast_cuts() {
+        let (kind, lines) = details(&import_failure(), None, Backend::Postgres);
+        assert!(matches!(kind, MessageKind::Error));
+        assert_eq!(
+            super::super::tabs::plain(&lines),
+            [
+                "Import failed at shop_clean.sql:3 (statement 2)",
+                "  ERROR 2BP01  cannot drop table customers because other objects depend on it",
+                &format!("     3 {} DROP TABLE customers", crate::icons::glyph("│")),
+                "  Rolled back — nothing changed.",
+                "  hint: Fix it and run the file again.",
+            ]
+            .join("\n")
+        );
+        assert!(lines[2].contains(&(Tone::Sql(Backend::Postgres), "DROP TABLE customers".into())), "the statement is highlighted as SQL");
+        assert_eq!(needs_reading(&import_failure()).as_deref(), Some("Import into postgres@local/shop"));
+    }
+
+    #[test]
+    fn an_export_failure_names_what_it_wrote_where() {
+        let f = outcome(TransferKind::Export, failed("~/orders.csv.gz", "disk full".into(), None, "No file was written."));
+        let (_, lines) = details(&f, None, Backend::Postgres);
+        assert_eq!(super::super::tabs::plain(&lines), "Export of public.orders to ~/orders.csv.gz failed\n  ERROR  disk full\n  No file was written.");
+        assert_eq!(needs_reading(&f).as_deref(), Some("Export public.orders"));
+    }
+
+    #[test]
+    fn success_details_count_the_work_and_name_the_file_and_time() {
+        let o = outcome(TransferKind::Export, OutcomeKind::Done { objects: None, transactions: None });
+        let (kind, lines) = details(&o, Some(86_016), Backend::Postgres);
+        assert!(matches!(kind, MessageKind::Ok));
+        assert_eq!(super::super::tabs::plain(&lines), "Exported public.orders to ~/orders.csv.gz in 1.25 s\n  2,400 rows · 84.0 kB");
+        assert_eq!(needs_reading(&o), None, "a success never interrupts");
+        let mut i = import_outcome(OutcomeKind::Done { objects: Some("3 tables".into()), transactions: Some("1 transaction".into()) });
+        i.progress.errors = 2;
+        let (kind, lines) = details(&i, None, Backend::Postgres);
+        assert!(matches!(kind, MessageKind::Notice), "skipped statements are worth a second look");
+        assert_eq!(
+            super::super::tabs::plain(&lines),
+            "Imported shop.sql.gz into postgres@local/shop in 1.25 s\n  3 tables · 2,400 rows · 12 statements · 1 transaction · 2 errors skipped"
+        );
+    }
+
+    /// A cancel that kept committed work says how to resume; one that kept nothing has nothing to act on.
+    #[test]
+    fn cancel_details_give_the_state_and_the_resume_hint() {
+        let kept = OutcomeKind::Cancelled { state: "2 statements before line 9 committed.".into(), resume_hint: Some("Run it again with --from-line 9 to continue.".into()) };
+        let o = import_outcome(kept);
+        let (kind, lines) = details(&o, None, Backend::Postgres);
+        assert!(matches!(kind, MessageKind::Notice));
+        assert_eq!(
+            super::super::tabs::plain(&lines),
+            "Import cancelled after 1.25 s\n  2,400 rows · 12 statements\n  2 statements before line 9 committed.\n  hint: Run it again with --from-line 9 to continue."
+        );
+        assert!(needs_reading(&o).is_some());
+        let dump = outcome(TransferKind::Dump, OutcomeKind::Cancelled { state: "No file was written.".into(), resume_hint: None });
+        assert_eq!(super::super::tabs::plain(&details(&dump, None, Backend::Postgres).1), "Dump cancelled after 1.25 s\n  2,400 rows · 0 B\n  No file was written.");
+        assert_eq!(needs_reading(&dump), None);
     }
 }
