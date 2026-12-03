@@ -192,6 +192,14 @@ pub struct Importer {
     window_bytes: usize,
     /// MySQL: below max_allowed_packet.
     window_cap: usize,
+    /// Session setup run again from before `--from-line`.
+    replayed: Vec<String>,
+    /// The client command last handed to the caller, and its line.
+    command: Option<(String, u64)>,
+    /// A client command ended the transaction that held statements of this import.
+    ended: Option<String>,
+    /// MySQL's ROLLBACK couldn't undo changes to non-transactional tables.
+    nontx_left: bool,
 }
 
 struct Queued {
@@ -243,6 +251,10 @@ impl Importer {
             window: Vec::new(),
             window_bytes: 0,
             window_cap: WINDOW_BYTES,
+            replayed: Vec::new(),
+            command: None,
+            ended: None,
+            nontx_left: false,
         }
     }
 
@@ -277,6 +289,9 @@ impl Importer {
     pub async fn step(&mut self, conn: &mut Connection) -> Step {
         if let Some(o) = &self.finished {
             return Step::Finished(Box::new(o.clone()));
+        }
+        if let Some(o) = self.after_command(conn).await {
+            return self.finish(o);
         }
         if !self.started {
             self.started = true;
@@ -319,19 +334,26 @@ impl Importer {
                     }
                 }
                 Item::Meta { text, line } => {
-                    let skipped = self.opts.from_line.is_some_and(|f| line < f);
-                    if skipped || self.opts.dry_run || ignored_meta(&text, self.backend) {
+                    let connects = changes_connection(&text, self.backend);
+                    let before = self.opts.from_line.is_some_and(|f| line < f);
+                    if (before && !connects) || self.opts.dry_run || ignored_meta(&text, self.backend) {
                         continue;
+                    }
+                    if before {
+                        self.replayed.push(text.clone());
                     }
                     if let Some(o) = self.flush(conn).await {
                         return self.finish(o);
                     }
+                    // Under -1 a script may run inside the transaction; whether it ended it is checked after.
+                    let leaves = connects || (runs_script(&text, self.backend) && self.opts.tx != TxMode::Single);
                     if (self.ours || self.autocommit.is_some())
-                        && changes_connection(&text, self.backend)
+                        && leaves
                         && let Some(o) = self.leave_transaction(conn, &text, line).await
                     {
                         return self.finish(o);
                     }
+                    self.command = Some((text.clone(), line));
                     return Step::Meta { text, line };
                 }
                 // The data of a COPY that was skipped or refused.
@@ -345,7 +367,10 @@ impl Importer {
         if let Some(o) = &self.finished {
             return o.clone();
         }
-        let o = self.cancelled(conn, None).await;
+        let o = match self.after_command(conn).await {
+            Some(o) => o,
+            None => self.cancelled(conn, None).await,
+        };
         self.finished = Some(o.clone());
         o
     }
@@ -355,7 +380,10 @@ impl Importer {
         if let Some(o) = &self.finished {
             return o.clone();
         }
-        let o = self.end(conn).await;
+        let o = match self.after_command(conn).await {
+            Some(o) => o,
+            None => self.end(conn).await,
+        };
         self.finished = Some(o.clone());
         o
     }
@@ -373,7 +401,32 @@ impl Importer {
             let _ = control(conn, &format!("SET autocommit = {saved}")).await;
         }
         self.plan = Plan::Each;
-        self.reason = Some(format!("{text} changed the connection"));
+        let why = if changes_connection(text, self.backend) { "changed the connection" } else { "runs another script" };
+        self.reason = Some(format!("{text} {why}"));
+        None
+    }
+
+    /// A script the command ran, or a new connection, may have ended the transaction holding our statements.
+    async fn after_command(&mut self, conn: &mut Connection) -> Option<Outcome> {
+        let (text, line) = self.command.take()?;
+        if conn.in_transaction() || !(self.ours || self.user_tx || self.pending > 0) {
+            return None;
+        }
+        let n = std::mem::take(&mut self.pending);
+        let from = self.uncommitted.take().unwrap_or(line);
+        (self.ours, self.user_tx, self.batch) = (false, false, 0);
+        let cmd = text.split_whitespace().next().unwrap_or(&text);
+        if n > 0 {
+            self.ended = Some(if changes_connection(&text, self.backend) {
+                format!("{cmd} at line {line} replaced the connection, rolling back {} from line {from} in its open transaction.", statements(n))
+            } else {
+                format!("{cmd} at line {line} ended the open transaction, which committed or rolled back {} from line {from}.", statements(n))
+            });
+        }
+        if self.opts.tx == TxMode::Single && self.plan != Plan::Each {
+            let e = DbError::query(format!("{cmd} ended the import's transaction"));
+            return Some(self.stop(conn, line, &text, e).await);
+        }
         None
     }
 
@@ -449,7 +502,7 @@ impl Importer {
     async fn statement(&mut self, conn: &mut Connection, text: String, raw: Option<Vec<u8>>, line: u64) -> Option<Outcome> {
         self.index += 1;
         if self.opts.from_line.is_some_and(|f| line < f) {
-            return None;
+            return self.replay(conn, text, raw, line).await;
         }
         let shape = Shape::of(&text, self.backend);
         self.progress.line = Some(line);
@@ -529,6 +582,23 @@ impl Importer {
             Err(Fail::Db(e)) => self.failed(conn, line, &text, e, savepoint).await,
             Err(Fail::Input(e)) => Some(self.input_failed(conn, e, line).await),
         }
+    }
+
+    /// Before `--from-line`: the session setup a dump starts with runs again, everything else is skipped.
+    async fn replay(&mut self, conn: &mut Connection, text: String, raw: Option<Vec<u8>>, line: u64) -> Option<Outcome> {
+        if self.opts.dry_run || !Shape::of(&text, self.backend).setup {
+            return None;
+        }
+        let started = Instant::now();
+        let (res, d) = exec(conn, &text, raw.as_deref(), None).await;
+        let error = res.as_ref().err();
+        let elapsed = started.elapsed();
+        self.observe(StatementDone { sql: &text, line, elapsed, status: d.status.as_deref(), rows: d.rows, error, notices: &d.notices });
+        if let Err(e) = res {
+            return self.failed(conn, line, &text, e, false).await;
+        }
+        self.replayed.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
+        None
     }
 
     /// Statements that return no rows and can't end a transaction, under `OnError::Stop`: nothing may
@@ -660,7 +730,8 @@ impl Importer {
         if let Some(i) = shape.object {
             self.objects[i] += 1;
         }
-        if in_tx {
+        // `COMMIT AND CHAIN` ends the transaction it ran in although a new one is open after it.
+        if in_tx && !shape.ends {
             if self.pending == 0 {
                 self.uncommitted = Some(line);
             }
@@ -689,6 +760,11 @@ impl Importer {
 
     async fn commit(&mut self, conn: &mut Connection) -> DbResult<()> {
         self.batch = 0;
+        // Postgres answers COMMIT in an aborted transaction with a ROLLBACK, not an error.
+        if self.ours && conn.in_transaction() && self.backend == Backend::Postgres && aborted(conn).await {
+            let e = DbError::query("the transaction was aborted by an earlier error, so COMMIT would roll it back");
+            return Err(DbError { code: Some("25P02".into()), ..e });
+        }
         if (self.ours && conn.in_transaction()) || self.autocommit.is_some() {
             control(conn, "COMMIT").await?;
         }
@@ -737,6 +813,7 @@ impl Importer {
         }
         self.progress.errors += 1;
         let fatal = e.kind == ErrorKind::Connection || (self.backend == Backend::MySql && e.code.as_deref() == Some("1213"));
+        let ended = !fatal && self.server_ended(conn, text).await;
         if self.opts.on_error == OnError::Continue && !fatal {
             if savepoint {
                 let undo = async {
@@ -747,9 +824,13 @@ impl Importer {
                     return Some(self.stop(conn, line, text, e2).await);
                 }
             }
-            if self.ours && !conn.in_transaction() {
-                let mut e = e;
-                e.message.push_str("\nThe server ended the import's transaction.");
+            let mut e = e;
+            if ended {
+                e.message.push_str("\nThe server rolled back the transaction it ran in.");
+                return Some(self.stop(conn, line, text, e).await);
+            }
+            if self.backend == Backend::Postgres && !savepoint && conn.in_transaction() && aborted(conn).await {
+                e.message.push_str("\nThe transaction is aborted, so every statement after it would fail.");
                 return Some(self.stop(conn, line, text, e).await);
             }
             if self.failures.len() < KEEP {
@@ -760,6 +841,27 @@ impl Importer {
             return None;
         }
         Some(self.stop(conn, line, text, e).await)
+    }
+
+    /// After a failed statement: whether the server rolled back the transaction it ran in. MySQL's
+    /// status is stale after an error, and a statement that commits implicitly did so before failing.
+    async fn server_ended(&mut self, conn: &mut Connection, text: &str) -> bool {
+        if !(self.ours || self.user_tx || self.pending > 0) {
+            return false;
+        }
+        if self.backend == Backend::MySql {
+            let _ = control(conn, "DO 0").await;
+        }
+        if conn.in_transaction() {
+            return false;
+        }
+        self.user_tx = false;
+        if self.backend == Backend::MySql && Shape::of(text, self.backend).commits {
+            self.kept += std::mem::take(&mut self.pending);
+            self.uncommitted = None;
+            return false;
+        }
+        true
     }
 
     async fn stop(&mut self, conn: &mut Connection, line: u64, text: &str, e: DbError) -> Outcome {
@@ -814,7 +916,7 @@ impl Importer {
         }
         self.pending = 0;
         if let Some(saved) = self.autocommit.take() {
-            let _ = control(conn, "ROLLBACK").await;
+            self.nontx_left = rollback(conn).await;
             let _ = control(conn, &format!("SET autocommit = {saved}")).await;
             return true;
         }
@@ -822,7 +924,7 @@ impl Importer {
         if !conn.in_transaction() {
             return ours;
         }
-        let _ = control(conn, "ROLLBACK").await;
+        self.nontx_left = rollback(conn).await;
         true
     }
 
@@ -832,30 +934,37 @@ impl Importer {
         } else {
             ""
         };
-        let from = Some(Hint::ResumeFrom(resume));
         if self.user_tx {
             return ("Your transaction is still open: ROLLBACK undoes the import.".into(), None);
         }
-        if lost {
-            let mut s = "The connection was lost; the server rolled back what wasn't committed.".to_string();
-            if self.kept > 0 {
-                s.push_str(&format!(" {} before line {resume} committed.{ddl}", statements(self.kept)));
-                return (s, from);
+        // Running the file again would repeat what a client command or a non-transactional table kept.
+        let clean = self.ended.is_none() && !self.nontx_left;
+        let from = clean.then_some(Hint::ResumeFrom(resume));
+        let (s, hint) = if lost {
+            let s = "The connection was lost; the server rolled back what wasn't committed.".to_string();
+            match self.kept {
+                0 => (s, None),
+                n => (format!("{s} {} before line {resume} committed.{ddl}", statements(n)), from),
             }
-            return (s, None);
+        } else if rolled {
+            let remain = if self.nontx_left { ", but changes to non-transactional tables remain" } else { "" };
+            match self.kept {
+                0 if clean && ddl.is_empty() => ("Rolled back — nothing changed.".into(), Some(Hint::SkipFailing)),
+                0 => (format!("Rolled back{remain}.{ddl}"), clean.then_some(Hint::SkipFailing)),
+                n => (format!("Rolled back to line {resume}{remain}; {} before it committed.{ddl}", statements(n)), from),
+            }
+        } else {
+            match self.kept {
+                0 if self.ended.is_some() => (String::new(), None),
+                0 => ("Nothing was committed.".into(), None),
+                n => (format!("{} before line {resume} committed.", statements(n)), from),
+            }
+        };
+        match &self.ended {
+            Some(e) if s.is_empty() => (e.clone(), hint),
+            Some(e) => (format!("{s} {e}"), hint),
+            None => (s, hint),
         }
-        if rolled && self.kept == 0 {
-            let s = if ddl.is_empty() { "Rolled back — nothing changed.".to_string() } else { format!("Rolled back.{ddl}") };
-            return (s, Some(Hint::SkipFailing));
-        }
-        if rolled {
-            let s = format!("Rolled back to line {resume}; {} before it committed.{ddl}", statements(self.kept));
-            return (s, from);
-        }
-        if self.kept == 0 {
-            return ("Nothing was committed.".into(), None);
-        }
-        (format!("{} before line {resume} committed.", statements(self.kept)), from)
     }
 
     async fn end(&mut self, conn: &mut Connection) -> Outcome {
@@ -879,6 +988,14 @@ impl Importer {
             return self.stop(conn, line, &format!("SET autocommit = {saved}"), e).await;
         }
         let mut facts = vec![self.plan_text()];
+        if let Some(f) = self.opts.from_line.filter(|_| !self.replayed.is_empty()) {
+            let shown: Vec<&str> = self.replayed.iter().take(3).map(String::as_str).collect();
+            let more = if self.replayed.len() > 3 { format!(" and {} more", self.replayed.len() - 3) } else { String::new() };
+            facts.push(format!("session setup before line {f} replayed: {}{more}", shown.join(", ")));
+        }
+        if let Some(e) = &self.ended {
+            facts.push(e.trim_end_matches('.').to_string());
+        }
         if !self.user_tx && conn.in_transaction() {
             facts.push("the script left a transaction open".into());
         }
@@ -1050,6 +1167,10 @@ fn changes_connection(text: &str, backend: Backend) -> bool {
     matches!(special::parse(text, backend), Some(Ok(Special::Connect { target: Some(_) })))
 }
 
+fn runs_script(text: &str, backend: Backend) -> bool {
+    matches!(special::parse(text, backend), Some(Ok(Special::Source { .. })))
+}
+
 enum Fail {
     Db(DbError),
     Input(io::Error),
@@ -1120,6 +1241,17 @@ async fn control(conn: &mut Connection, sql: &str) -> DbResult<()> {
     exec(conn, sql, None, None).await.0.map(|_| ())
 }
 
+/// Postgres: the open transaction failed and accepts nothing but its end.
+async fn aborted(conn: &mut Connection) -> bool {
+    matches!(control(conn, "SELECT 1").await, Err(e) if e.code.as_deref() == Some("25P02"))
+}
+
+/// ROLLBACK; true when MySQL couldn't undo changes to non-transactional tables (warning 1196).
+async fn rollback(conn: &mut Connection) -> bool {
+    let (_, d) = exec(conn, "ROLLBACK", None, None).await;
+    d.notices.iter().any(|n| n.message.ends_with("(1196)"))
+}
+
 /// tokio-postgres loses its place in the protocol when COPY fails at Execute (and `copy_in` then
 /// closes the connection), so a target COPY would fail on is checked first.
 async fn copy_target_check(conn: &mut Connection, target: &CopyTarget) -> DbResult<()> {
@@ -1171,7 +1303,13 @@ struct Shape {
     tx: TxEffect,
     /// Transaction control a savepoint of ours must not wrap.
     controls_tx: bool,
+    /// Ends the transaction it runs in, even when `AND CHAIN` opens the next.
+    ends: bool,
     rolls_back: bool,
+    /// Only sets session state; replayed before `--from-line`.
+    setup: bool,
+    /// MySQL commits the open transaction before running it.
+    commits: bool,
     ddl: bool,
     non_tx: Option<String>,
     object: Option<usize>,
@@ -1187,15 +1325,21 @@ impl Shape {
         let w = |i: usize| up.get(i).map_or("", String::as_str);
         let first = (!w(0).is_empty()).then(|| w(0).to_string());
         let verb = if w(0) == "WITH" { classify::main_verb(text, backend) } else { first.clone() };
-        let controls_tx = matches!(
-            w(0),
-            "BEGIN" | "START" | "COMMIT" | "END" | "ABORT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "PREPARE"
-        );
+        let controls_tx = matches!(w(0), "BEGIN" | "START" | "COMMIT" | "END" | "ABORT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE")
+            || (w(0) == "PREPARE" && w(1) == "TRANSACTION");
         let tx = if controls_tx { classify::transaction_effect(&head, backend) } else { TxEffect::None };
+        let ends = tx != TxEffect::None && matches!(w(0), "COMMIT" | "END" | "ABORT" | "ROLLBACK" | "PREPARE");
+        let setup = match (backend, w(0)) {
+            (Backend::Postgres | Backend::MySql, "SET") => w(1) != "TRANSACTION",
+            (Backend::MySql, "USE") | (Backend::Sqlite, "PRAGMA") => true,
+            (Backend::Postgres, "SELECT") => only_set_config(&toks, &up),
+            _ => false,
+        };
         let non_tx = match (backend, w(0), w(1)) {
             (Backend::Postgres | Backend::Sqlite, "VACUUM", _) => Some("VACUUM".to_string()),
             (Backend::Sqlite, "ATTACH" | "DETACH", _) => Some(w(0).to_string()),
             (Backend::Postgres, "CREATE" | "DROP", "DATABASE" | "TABLESPACE" | "SUBSCRIPTION")
+            | (Backend::Postgres, "COMMIT" | "ROLLBACK", "PREPARED")
             | (Backend::Postgres, "ALTER", "SYSTEM")
             | (Backend::Postgres, "REINDEX", "DATABASE" | "SYSTEM") => Some(format!("{} {}", w(0), w(1))),
             (Backend::Postgres, v, _) if v != "REFRESH" && up.iter().any(|w| w == "CONCURRENTLY") => {
@@ -1219,9 +1363,15 @@ impl Shape {
         };
         let table = name_at.and_then(|i| name(&head, &toks, i)).map(|(_, shown, _)| shown);
         let copy = (backend == Backend::Postgres && w(0) == "COPY").then(|| copy_target(text)).flatten();
+        let ddl = matches!(w(0), "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE");
         Shape {
-            rolls_back: tx == TxEffect::End && matches!(w(0), "ROLLBACK" | "ABORT"),
-            ddl: matches!(w(0), "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE"),
+            rolls_back: ends && matches!(w(0), "ROLLBACK" | "ABORT"),
+            commits: ddl
+                || tx != TxEffect::None
+                || matches!(w(0), "GRANT" | "REVOKE" | "LOCK" | "UNLOCK" | "ANALYZE" | "CHECK" | "OPTIMIZE" | "REPAIR" | "FLUSH" | "RESET" | "CACHE"),
+            ddl,
+            ends,
+            setup,
             head: head.into_owned(),
             first,
             verb,
@@ -1233,6 +1383,27 @@ impl Shape {
             copy,
         }
     }
+}
+
+/// `SELECT [pg_catalog.]set_config(…)` and nothing more, as pg_dump writes it.
+fn only_set_config(toks: &[Token], up: &[String]) -> bool {
+    let at = if up.get(1).is_some_and(|w| w == "PG_CATALOG") { 3 } else { 1 };
+    if up.get(at).is_none_or(|w| w != "SET_CONFIG") || toks.get(at + 1).is_none_or(|t| t.kind != TokenKind::LParen) {
+        return false;
+    }
+    let mut depth = 0;
+    for (i, t) in toks.iter().enumerate().skip(at + 1) {
+        match t.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            // `toks` holds at most 16 tokens, so a full list may hide more.
+            return i + 1 == toks.len() && toks.len() < 16;
+        }
+    }
+    false
 }
 
 fn prefix(text: &str) -> &str {
