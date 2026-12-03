@@ -449,6 +449,14 @@ impl Connection {
         dispatch!(self, c => c.info())
     }
 
+    /// The Postgres connection, for what only Postgres has (COPY).
+    pub fn postgres_mut(&mut self) -> Option<&mut postgres::PgConn> {
+        match self {
+            Connection::Postgres(c) => Some(c),
+            _ => None,
+        }
+    }
+
     /// Executes ONE statement (already split by `sql::split`), streaming events into `tx`.
     /// If the receiver is dropped the driver stops reading rows as soon as practical.
     pub async fn execute(&mut self, sql: &str, tx: &mpsc::Sender<ExecEvent>) -> DbResult<()> {
