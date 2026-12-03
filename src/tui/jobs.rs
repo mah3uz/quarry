@@ -463,10 +463,12 @@ pub fn notice(o: &Outcome, size: Option<u64>) -> (Level, String) {
 fn import_notice(o: &Outcome) -> (Level, String) {
     let p = &o.progress;
     match &o.result {
-        OutcomeKind::Done { objects, transactions } => {
-            let mut facts = vec![rows(p.rows), statements(p.statements)];
+        OutcomeKind::Done { objects, .. } => {
+            let mut facts = vec![rows(p.rows)];
+            if p.errors > 0 {
+                facts.push(format!("{} skipped", super::import::grouped(p.errors)));
+            }
             facts.extend(objects.clone());
-            facts.extend(transactions.clone());
             facts.push(seconds(o.elapsed));
             let level = if p.errors > 0 { Level::Warning } else { Level::Success };
             (level, format!("Imported {} → {}", facts.join(" · "), p.target))
@@ -646,7 +648,7 @@ mod tests {
     #[test]
     fn import_notices_name_where_it_failed_and_what_the_database_holds() {
         let done = import_outcome(OutcomeKind::Done { objects: Some("3 tables".into()), transactions: Some("1 transaction".into()) });
-        assert_eq!(notice(&done, None), (Level::Success, "Imported 2,400 rows · 12 statements · 3 tables · 1 transaction · 1.2s → postgres@local/shop".into()));
+        assert_eq!(notice(&done, None), (Level::Success, "Imported 2,400 rows · 3 tables · 1.2s → postgres@local/shop".into()));
         let f = Failure {
             location: Some("shop.sql.gz:23".into()),
             statement_index: Some(4),
@@ -670,7 +672,7 @@ mod tests {
     fn skipped_statements_make_the_import_notice_a_warning() {
         let mut o = import_outcome(OutcomeKind::Done { objects: None, transactions: Some("1 transaction · failed at line 9".into()) });
         o.progress.errors = 1;
-        assert_eq!(notice(&o, None).0, Level::Warning);
+        assert_eq!(notice(&o, None), (Level::Warning, "Imported 2,400 rows · 1 skipped · 1.2s → postgres@local/shop".into()));
     }
 
     #[test]

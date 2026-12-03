@@ -160,6 +160,7 @@ impl ImportForm {
         if generation != self.generation || !matches!(self.scan, Scan::Reading) {
             return;
         }
+        self.error = None;
         self.scan = match result {
             Ok(d) => Scan::Ready(Box::new(d)),
             Err(e) => Scan::Failed(e),
@@ -403,7 +404,8 @@ impl ImportForm {
             match destructive {
                 Some((n, Some(line), first)) if n > 0 => {
                     let what = first.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
-                    Some((format!("{} {} (first: line {line} {what})", icons::get().warning, destructive_count(n)), warn))
+                    let what = what.trim_end_matches(';');
+                    Some((format!("{} {} · line {line} {what}", icons::get().warning, destructive_count(n)), warn))
                 }
                 _ => None,
             }
@@ -661,7 +663,10 @@ mod tests {
         f.path.set_value("shop.dump");
         f.scan = Scan::Reading;
         f.generation = 1;
+        f.handle_key(key(KeyCode::Enter));
+        assert_eq!(f.error.as_deref(), Some("Still reading the file…"));
         f.detected(1, Err("shop.dump is a pg_dump custom-format archive; restore it with pg_restore".into()));
+        assert_eq!(f.error, None, "the answer replaces the wait");
         assert!(matches!(f.handle_key(ctrl_d()), DialogResult::None));
         assert!(f.error.as_deref().is_some_and(|e| e.contains("pg_restore")));
     }
