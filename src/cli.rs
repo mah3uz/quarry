@@ -76,6 +76,21 @@ pub struct Args {
     /// Execute SQL from a file and exit
     #[arg(short = 'f', long, add = ArgValueCompleter::new(PathCompleter::file()))]
     pub file: Option<PathBuf>,
+    /// Write a SQL script of the database to FILE ('-' for stdout; .gz and .zst compress) and exit
+    #[arg(long, value_name = "FILE", add = ArgValueCompleter::new(PathCompleter::file()))]
+    pub dump: Option<PathBuf>,
+    /// Dump only this table (repeatable)
+    #[arg(long = "dump-table", value_name = "TABLE", action = ArgAction::Append, requires = "dump")]
+    pub dump_table: Vec<String>,
+    /// With --dump: schema only, no rows
+    #[arg(long, requires = "dump", conflicts_with = "data_only")]
+    pub schema_only: bool,
+    /// With --dump: rows only, no schema
+    #[arg(long, requires = "dump")]
+    pub data_only: bool,
+    /// With --dump: rows per INSERT statement
+    #[arg(long, value_name = "N", requires = "dump", value_parser = clap::value_parser!(std::num::NonZeroUsize))]
+    pub rows_per_insert: Option<std::num::NonZeroUsize>,
     /// Output format: rounded, psql, ascii, csv, tsv, json, jsonl, markdown, html, vertical, sql-insert …
     #[arg(short = 'F', long, add = ArgValueCandidates::new(crate::completions::formats))]
     pub format: Option<String>,

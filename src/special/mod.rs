@@ -2,6 +2,7 @@ pub mod favorites;
 pub mod introspect;
 mod parse;
 mod registry;
+pub mod transfer;
 #[cfg(test)]
 mod tests;
 
@@ -130,6 +131,10 @@ pub enum Special {
     Tui,
     /// `\export format file query` — write a query's full result to a file.
     Export { format: TableFormat, path: String, query: String },
+    /// `\dump [file] [table …] [options]` — write a SQL script of the database.
+    Dump(transfer::DumpArgs),
+    /// `\copy table from|to file` — client-side COPY (Postgres).
+    Copy(transfer::CopyArgs),
     /// `.load path`
     LoadExtension { path: String },
     /// `\history [n]`

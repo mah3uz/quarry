@@ -688,6 +688,8 @@ impl Session {
             }
             Special::ReadOnly(v) => self.set_readonly(v.unwrap_or(!self.readonly)),
             Special::Export { format, path, query } => self.export(format, &path, &query),
+            Special::Dump(a) => drop(self.dump_cmd(&a)),
+            Special::Copy(a) => self.copy_cmd(&a),
             Special::LoadExtension { path } => match self.rt.block_on(self.conn.load_extension(&path)) {
                 Ok(()) => self.msg(&p.muted(&format!("Loaded {path}."))),
                 Err(e) => self.fail(&e.to_string()),

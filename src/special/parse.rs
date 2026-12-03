@@ -337,6 +337,8 @@ fn parse_backslash(rest: &str, backend: Backend) -> Option<Parsed> {
         "readonly" => return Some(bool_opt(args, "\\readonly [on|off]").map(Special::ReadOnly)),
         "tui" => Special::Tui,
         "export" => return Some(export(args)),
+        "dump" => return Some(super::transfer::parse_dump(args).map(Special::Dump)),
+        "copy" => return Some(super::transfer::parse_copy(args).map(Special::Copy)),
         "history" => match args {
             "" => Special::History(None),
             n => match n.parse() {

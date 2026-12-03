@@ -541,3 +541,241 @@ fn export_jsonl_is_one_object_per_row() {
     assert_eq!(rows.len(), 50);
     assert_eq!(rows[6], serde_json::json!({"id": 7, "name": "row 7"}));
 }
+
+fn gunzip(path: &std::path::Path) -> String {
+    use std::io::Read;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap()).read_to_string(&mut text).unwrap();
+    text
+}
+
+fn tsv(target: &str, query: &str) -> String {
+    let o = quarry(&[target, "-e", query], None);
+    assert!(o.status.success(), "{query}: {}", String::from_utf8_lossy(&o.stderr));
+    stdout(&o)
+}
+
+const DUMP_SEED: &str = "create table t (id integer primary key, name text, note text);\n\
+    insert into t values (1, 'plain', null), (2, 'it''s, \"quoted\"', 'line1' || char(10) || 'line2'), (3, 'héllo ✓', '');\n\
+    create table u (k text primary key, v real);\ninsert into u values ('a', 1.5);\n\
+    create view tv as select id from t where id > 1;\n";
+
+#[test]
+fn dump_to_a_gzip_file_reloads_into_a_new_database() {
+    let db = temp_db("dump-src");
+    assert!(quarry(&[&db], Some(DUMP_SEED)).status.success());
+    let dir = test_dir("dump-gz");
+    let file = dir.join("out.sql.gz");
+    let o = quarry(&[&db, "--dump", file.to_str().unwrap()], None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(o.stdout.is_empty() && o.stderr.is_empty(), "a successful batch dump is silent");
+    assert!(std::fs::read(&file).unwrap().starts_with(&[0x1f, 0x8b]), "the .gz name compresses");
+
+    let copy = temp_db("dump-copy");
+    let o = quarry(&[&copy], Some(&gunzip(&file)));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    for q in ["select * from t order by id", "select * from u", "select * from tv order by id"] {
+        assert_eq!(tsv(&copy, q), tsv(&db, q), "{q}");
+    }
+    assert!(tsv(&db, "select count(*) from t").contains('3'));
+}
+
+#[test]
+fn dump_options_choose_tables_and_parts() {
+    let db = temp_db("dump-opts");
+    assert!(quarry(&[&db], Some(DUMP_SEED)).status.success());
+    let dump = |args: &[&str]| {
+        let mut a = vec![db.as_str(), "--dump", "-"];
+        a.extend_from_slice(args);
+        let o = quarry(&a, None);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        stdout(&o)
+    };
+    let schema = dump(&["--schema-only"]);
+    assert!(schema.contains("CREATE TABLE") && !schema.contains("INSERT INTO"), "{schema}");
+    let data = dump(&["--data-only"]);
+    assert!(data.contains("INSERT INTO") && !data.contains("CREATE TABLE"), "{data}");
+    let one = dump(&["--dump-table", "u"]);
+    assert!(one.contains("CREATE TABLE u") && !one.contains("plain"), "only the named table: {one}");
+    let batched = dump(&["--data-only", "--dump-table", "t", "--rows-per-insert", "1"]);
+    assert_eq!(batched.matches("INSERT INTO").count(), 3, "{batched}");
+}
+
+#[test]
+fn dump_refuses_an_existing_file_unless_told_to_overwrite() {
+    let db = temp_db("dump-exists");
+    assert!(quarry(&[&db], Some(DUMP_SEED)).status.success());
+    let dir = test_dir("dump-exists");
+    let file = dir.join("out.sql");
+    std::fs::write(&file, "keep me").unwrap();
+    let o = quarry(&[&db, "--dump", file.to_str().unwrap()], None);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("already exists"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep me");
+
+    let script = format!("\\dump -o {}\n", file.display());
+    assert!(quarry(&[&db], Some(&script)).status.success());
+    assert!(std::fs::read_to_string(&file).unwrap().contains("CREATE TABLE"));
+}
+
+#[test]
+fn dump_of_a_missing_table_fails_and_leaves_no_file() {
+    let db = temp_db("dump-missing");
+    assert!(quarry(&[&db], Some(DUMP_SEED)).status.success());
+    let dir = test_dir("dump-missing");
+    let file = dir.join("out.sql");
+    let o = quarry(&[&db, "--dump", file.to_str().unwrap(), "--dump-table", "nope"], None);
+    assert!(!o.status.success());
+    assert!(!file.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n != "config").collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// Runs `cmd` in a docker container; `None` when docker or the container isn't there.
+fn in_container(container: &str, cmd: &[&str], stdin: &str) -> Option<Output> {
+    let mut child = Command::new("docker")
+        .args(["exec", "-i", container])
+        .args(cmd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    let o = child.wait_with_output().ok()?;
+    (!String::from_utf8_lossy(&o.stderr).contains("No such container")).then_some(o)
+}
+
+/// `url` with its database replaced by `name`.
+fn with_database(url: &str, name: &str) -> String {
+    let base = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let scheme = &url[..url.len() - base.len()];
+    let host = base.split('/').next().unwrap();
+    format!("{scheme}{host}/{name}")
+}
+
+fn fresh_databases(admin: &str, names: &[&str]) {
+    for n in names {
+        let o = quarry(&[admin, "-e", &format!("drop database if exists {n}"), "-e", &format!("create database {n}")], None);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+fn drop_databases(admin: &str, names: &[&str]) {
+    for n in names {
+        quarry(&[admin, "-e", &format!("drop database if exists {n}")], None);
+    }
+}
+
+#[test]
+fn postgres_dump_reloads_with_psql() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    let admin = with_database(&url, "postgres");
+    let (src, dst) = (format!("quarry_test_dump_a{}", std::process::id()), format!("quarry_test_dump_b{}", std::process::id()));
+    fresh_databases(&admin, &[&src, &dst]);
+    let (src_url, dst_url) = (with_database(&url, &src), with_database(&url, &dst));
+    let seed = "create table t (id int primary key, name text, tags text[]);\n\
+        insert into t values (1, 'plain', '{a,b}'), (2, 'it''s \"q\"', null), (3, E'tab\\there\\nline', '{}');\n\
+        create view tv as select id from t where id > 1;\n";
+    assert!(quarry(&[&src_url], Some(seed)).status.success());
+    let dir = test_dir("dump-pg");
+    let file = dir.join("pg.sql.zst");
+    let o = quarry(&[&src_url, "--dump", file.to_str().unwrap()], None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let sql = String::from_utf8(zstd::decode_all(std::fs::File::open(&file).unwrap()).unwrap()).unwrap();
+
+    let loaded = in_container("postgres18", &["psql", "-U", "postgres", "-d", &dst, "-v", "ON_ERROR_STOP=1", "-q"], &sql);
+    let same = ["select * from t order by id", "select * from tv order by id"].iter().all(|q| tsv(&src_url, q) == tsv(&dst_url, q));
+    drop_databases(&admin, &[&src, &dst]);
+    match loaded {
+        None => eprintln!("SKIP: no postgres18 container"),
+        Some(o) => {
+            assert!(o.status.success(), "psql: {}", String::from_utf8_lossy(&o.stderr));
+            assert!(same, "reloaded rows differ");
+        }
+    }
+}
+
+#[test]
+fn mysql_dump_reloads_with_the_mysql_client() {
+    let Some(url) = server("QUARRY_TEST_MYSQL", "mysql://root@127.0.0.1:3306") else { return };
+    let admin = with_database(&url, "mysql");
+    let (src, dst) = (format!("quarry_test_dump_a{}", std::process::id()), format!("quarry_test_dump_b{}", std::process::id()));
+    fresh_databases(&admin, &[&src, &dst]);
+    let (src_url, dst_url) = (with_database(&url, &src), with_database(&url, &dst));
+    let seed = "create table t (id int primary key, name varchar(40), note text);\n\
+        insert into t values (1, 'plain', null), (2, 'it\\'s \"q\"', 'a\\nb'), (3, 'héllo ✓', '');\n\
+        create view tv as select id from t where id > 1;\n";
+    assert!(quarry(&[&src_url], Some(seed)).status.success());
+    let dir = test_dir("dump-mysql");
+    let file = dir.join("my.sql.gz");
+    let o = quarry(&[&src_url, "--dump", file.to_str().unwrap()], None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+
+    let loaded = in_container("mysql8", &["mysql", "-uroot", "--default-character-set=utf8mb4", &dst], &gunzip(&file));
+    let same = ["select * from t order by id", "select * from tv order by id"].iter().all(|q| tsv(&src_url, q) == tsv(&dst_url, q));
+    drop_databases(&admin, &[&src, &dst]);
+    match loaded {
+        None => eprintln!("SKIP: no mysql8 container"),
+        Some(o) => {
+            assert!(o.status.success(), "mysql: {}", String::from_utf8_lossy(&o.stderr));
+            assert!(same, "reloaded rows differ");
+        }
+    }
+}
+
+#[test]
+fn copy_loads_a_csv_gz_and_writes_it_back_out() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    let admin = with_database(&url, "postgres");
+    let name = format!("quarry_test_copy_rt{}", std::process::id());
+    fresh_databases(&admin, &[&name]);
+    let db = with_database(&url, &name);
+    let dir = test_dir("copy-rt");
+    let csv = "id,name,note\n1,plain,\n2,\"with, comma\",\"multi\nline\"\n3,\"say \"\"hi\"\"\",x\n";
+    let input = dir.join("in.csv.gz");
+    let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(&input).unwrap(), flate2::Compression::default());
+    gz.write_all(csv.as_bytes()).unwrap();
+    gz.finish().unwrap();
+    let output = dir.join("out.csv");
+
+    let setup = quarry(&[&db, "-e", "create table t (id int primary key, name text, note text)"], None);
+    assert!(setup.status.success(), "{}", String::from_utf8_lossy(&setup.stderr));
+    let from = format!("\\copy t from '{}' with (format csv, header)", input.display());
+    let to = format!("\\copy t to '{}' with (format csv, header)", output.display());
+    let o = quarry(&[&db, "-e", &from, "-e", &to], None);
+    let rows = tsv(&db, "select count(*) from t");
+    let written = std::fs::read_to_string(&output);
+    drop_databases(&admin, &[&name]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(rows, "count\n3\n");
+    assert_eq!(written.unwrap(), csv, "the file written back equals the one read");
+}
+
+#[test]
+fn copy_to_a_missing_table_fails_and_the_session_carries_on() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    let admin = with_database(&url, "postgres");
+    let name = format!("quarry_test_copy_miss{}", std::process::id());
+    fresh_databases(&admin, &[&name]);
+    let db = with_database(&url, &name);
+    let dir = test_dir("copy-miss");
+    std::fs::write(dir.join("in.csv"), "1\n").unwrap();
+    let script = format!("\\copy nope from '{}'\nselect 7 as after;\n\\copy nope to stdout\nselect 8 as later;\n", dir.join("in.csv").display());
+    let o = quarry(&[&db, "--continue-on-error"], Some(&script));
+    drop_databases(&admin, &[&name]);
+    let (out, err) = (stdout(&o), String::from_utf8_lossy(&o.stderr).into_owned());
+    assert!(!o.status.success(), "a failed command fails the run");
+    assert!(err.contains("nope") && err.contains("does not exist"), "{err}");
+    assert!(out.contains('7') && out.contains('8'), "the connection survives: {out} {err}");
+    assert!(!err.contains("connection was closed"), "{err}");
+}
+
+#[test]
+fn copy_is_for_postgres_only() {
+    let db = temp_db("copy-sqlite");
+    let o = quarry(&[&db, "-e", "\\copy t from 'x'"], None);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("Postgres") && err.contains("\\i"), "{err}");
+}
