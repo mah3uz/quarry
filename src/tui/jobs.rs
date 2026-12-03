@@ -8,9 +8,10 @@ use tokio::sync::{Notify, mpsc};
 
 use super::app::Level;
 use super::sidebar::compact_count;
+use super::tabs::{MessageKind, Tone};
 use super::worker::{AppEvent, AppSender, ConnId};
 use crate::conn::ConnSpec;
-use crate::db::{Connection, DbError, ExecEvent};
+use crate::db::{Backend, Connection, DbError, ExecEvent};
 use crate::dump::{DumpOptions, DumpSummary};
 use crate::import::run::{Importer, Prescan, Step};
 use crate::import::{ImportOptions, input};
@@ -18,6 +19,7 @@ use crate::output::file::FileOut;
 use crate::output::{self, OutputOptions, TableFormat};
 use crate::progress::{Failure, Outcome, OutcomeKind, Progress, TransferKind};
 use crate::repl::progress::Rate;
+use crate::repl::prompt::human_duration;
 
 pub enum Work {
     /// Runs `sql` (after `setup`, e.g. a search_path) and streams its rows into the file.
@@ -50,16 +52,18 @@ pub struct Job {
     cancel: Arc<Notify>,
     pub cancelling: bool,
     pub dry_run: bool,
+    /// Highlights the failing statement in the outcome.
+    pub backend: Backend,
     /// The connection whose explorer reloads when the job ends: the import ran DDL.
     pub refresh: Option<ConnId>,
 }
 
 impl Job {
     pub fn start(rt: &Handle, app: AppSender, id: u64, spec: JobSpec) -> Job {
-        let (kind, target, dry_run) = match &spec.work {
-            Work::Export { .. } => (TransferKind::Export, home_relative(&spec.path), false),
-            Work::Dump { .. } => (TransferKind::Dump, home_relative(&spec.path), false),
-            Work::Import { spec: c, opts, .. } => (TransferKind::Import, c.label(), opts.dry_run),
+        let (kind, target, dry_run, backend) = match &spec.work {
+            Work::Export { spec: c, .. } => (TransferKind::Export, home_relative(&spec.path), false, c.backend),
+            Work::Dump { spec: c, .. } => (TransferKind::Dump, home_relative(&spec.path), false, c.backend),
+            Work::Import { spec: c, opts, .. } => (TransferKind::Import, c.label(), opts.dry_run, c.backend),
         };
         let mut progress = Progress::new(kind, spec.source.clone(), target);
         progress.rows_estimate = spec.rows_estimate;
@@ -90,7 +94,7 @@ impl Job {
             };
             let _ = app.send(super::Event::App(AppEvent::Job { id, event: JobEvent::Done { outcome: Box::new(outcome), size } }));
         });
-        Job { id, progress, rate: None, sampler: Rate::default(), cancel, cancelling: false, dry_run, refresh: None }
+        Job { id, progress, rate: None, sampler: Rate::default(), cancel, cancelling: false, dry_run, backend, refresh: None }
     }
 
     pub fn cancel(&mut self) {
@@ -449,7 +453,7 @@ pub fn notice(o: &Outcome, size: Option<u64>) -> (Level, String) {
             let mut facts = vec![rows(p.rows)];
             facts.extend(objects.clone().filter(|_| p.kind == TransferKind::Dump));
             facts.extend(size.map(bytes));
-            facts.push(seconds(o.elapsed));
+            facts.push(human_duration(o.elapsed));
             (Level::Success, format!("{done} {} → {}", facts.join(" · "), p.target))
         }
         OutcomeKind::Cancelled { state, .. } => (Level::Warning, format!("{what} cancelled. {state}")),
@@ -469,7 +473,7 @@ fn import_notice(o: &Outcome) -> (Level, String) {
                 facts.push(format!("{} skipped", super::import::grouped(p.errors)));
             }
             facts.extend(objects.clone());
-            facts.push(seconds(o.elapsed));
+            facts.push(human_duration(o.elapsed));
             let level = if p.errors > 0 { Level::Warning } else { Level::Success };
             (level, format!("Imported {} → {}", facts.join(" · "), p.target))
         }
@@ -492,6 +496,96 @@ pub fn dry_run_notice(o: &Outcome) -> (Level, String) {
         }
         _ => import_notice(o),
     }
+}
+
+/// The whole outcome, in the REPL's words, for the Messages pane: the toast only has room for its start.
+pub fn details(o: &Outcome, size: Option<u64>, backend: Backend) -> (MessageKind, Vec<Vec<(Tone, String)>>) {
+    let p = &o.progress;
+    let indent = |tone, text: &str| vec![(Tone::Text, "  ".to_string()), (tone, text.to_string())];
+    let hint = |h: &str| vec![(Tone::Text, "  ".to_string()), (Tone::Info, "hint: ".to_string()), (Tone::Text, h.to_string())];
+    let took = human_duration(o.elapsed);
+    match &o.result {
+        OutcomeKind::Done { objects, transactions } => {
+            let head = match p.kind {
+                TransferKind::Import => format!("Imported {} into {}", p.source, p.target),
+                TransferKind::Export => format!("Exported {} to {}", p.source, p.target),
+                TransferKind::Dump => format!("Dumped {} to {}", p.source, p.target),
+            };
+            let mut facts: Vec<String> = objects.iter().cloned().collect();
+            facts.extend(work(p, size));
+            facts.extend(transactions.iter().cloned());
+            let mut line = indent(Tone::Muted, &facts.join(" · "));
+            if p.errors > 0 {
+                line.push((Tone::Muted, " · ".into()));
+                line.push((Tone::Warning, format!("{} skipped", counted(p.errors, "error"))));
+            }
+            let kind = if p.errors > 0 { MessageKind::Notice } else { MessageKind::Ok };
+            (kind, vec![vec![(Tone::Text, head), (Tone::Muted, format!(" in {took}"))], line])
+        }
+        OutcomeKind::Cancelled { state, resume_hint } => {
+            let mut lines = vec![
+                vec![(Tone::Text, format!("{} cancelled", noun(p.kind))), (Tone::Muted, format!(" after {took}"))],
+                indent(Tone::Muted, &work(p, None).join(" · ")),
+                indent(Tone::Text, state),
+            ];
+            lines.extend(resume_hint.as_deref().map(hint));
+            (MessageKind::Notice, lines)
+        }
+        OutcomeKind::Failed(f) => {
+            let mut head = vec![(Tone::Error, match (p.kind, &f.location, f.statement_index) {
+                (TransferKind::Import, Some(at), _) => format!("Import failed at {at}"),
+                (TransferKind::Import, None, Some(n)) => format!("Import failed at statement {}", super::import::grouped(n)),
+                (TransferKind::Import, None, None) => "Import failed".to_string(),
+                (kind, _, _) => format!("{} of {} to {} failed", noun(kind), p.source, p.target),
+            })];
+            if let (TransferKind::Import, Some(_), Some(n)) = (p.kind, &f.location, f.statement_index) {
+                head.push((Tone::Muted, format!(" (statement {})", super::import::grouped(n))));
+            }
+            let code = f.code.as_ref().map_or("ERROR".to_string(), |c| format!("ERROR {c}"));
+            let mut message = f.message.trim().lines();
+            let mut lines = vec![head, vec![(Tone::Text, "  ".into()), (Tone::Error, format!("{code}  {}", message.next().unwrap_or_default()))]];
+            lines.extend(message.map(|l| indent(Tone::Error, l)));
+            if let Some(sql) = &f.statement {
+                let first = f.statement_line;
+                let last = first.map_or(0, |n| n + sql.lines().count().saturating_sub(1) as u64);
+                let w = last.to_string().len().max(4);
+                for (i, line) in sql.lines().enumerate() {
+                    let no = first.map_or(String::new(), |n| (n + i as u64).to_string());
+                    lines.push(vec![(Tone::Muted, format!("  {no:>w$} {} ", crate::icons::glyph("│"))), (Tone::Sql(backend), line.to_string())]);
+                }
+            }
+            if !f.state.is_empty() {
+                lines.push(indent(Tone::Text, &f.state));
+            }
+            lines.extend(f.hint.as_deref().map(hint));
+            (MessageKind::Error, lines)
+        }
+    }
+}
+
+/// The title, as the dialog that started it had, of an outcome the user has to read: a failure,
+/// or a cancel that left work to resume.
+pub fn needs_reading(o: &Outcome) -> Option<String> {
+    let p = &o.progress;
+    match &o.result {
+        OutcomeKind::Failed(_) | OutcomeKind::Cancelled { resume_hint: Some(_), .. } => Some(match p.kind {
+            TransferKind::Import => format!("Import into {}", p.target),
+            kind => format!("{} {}", noun(kind), p.source),
+        }),
+        _ => None,
+    }
+}
+
+/// How much was done: rows and statements for an import, rows and the file's size otherwise.
+fn work(p: &Progress, size: Option<u64>) -> [String; 2] {
+    match p.kind {
+        TransferKind::Import => [counted(p.rows, "row"), counted(p.statements, "statement")],
+        _ => [counted(p.rows, "row"), bytes(size.unwrap_or(p.bytes))],
+    }
+}
+
+fn counted(n: u64, one: &str) -> String {
+    format!("{} {one}{}", super::import::grouped(n), if n == 1 { "" } else { "s" })
 }
 
 fn statements(n: u64) -> String {
@@ -525,10 +619,6 @@ pub(super) fn bytes(n: u64) -> String {
     format!("{:.1} TB", n as f64 / scale as f64)
 }
 
-fn seconds(d: Duration) -> String {
-    let s = d.as_secs_f64();
-    if s < 60.0 { format!("{s:.1}s") } else { format!("{}m {:02}s", d.as_secs() / 60, d.as_secs() % 60) }
-}
 
 #[cfg(test)]
 mod tests {
@@ -537,7 +627,7 @@ mod tests {
     fn job(kind: TransferKind) -> Job {
         let mut progress = Progress::new(kind, "public.orders", "~/orders.csv.gz");
         progress.rows_estimate = Some(2_400_000);
-        Job { id: 1, progress, rate: None, sampler: Rate::default(), cancel: Arc::new(Notify::new()), cancelling: false, dry_run: false, refresh: None }
+        Job { id: 1, progress, rate: None, sampler: Rate::default(), cancel: Arc::new(Notify::new()), cancelling: false, dry_run: false, backend: Backend::Postgres, refresh: None }
     }
 
     #[test]

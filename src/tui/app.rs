@@ -1900,6 +1900,7 @@ impl App {
                     scroll: 0,
                     hscroll: 0,
                     footer: "y copy value · j/k scroll · esc close".into(),
+                    styled: Vec::new(),
                 }));
             }
             GridEvent::StartSearch => {
@@ -2819,10 +2820,27 @@ impl App {
         match event {
             JobEvent::Progress(p) => job.update(p),
             JobEvent::Done { outcome, size } => {
-                let (dry_run, refresh) = (job.dry_run, job.refresh);
+                let (dry_run, refresh, backend) = (job.dry_run, job.refresh, job.backend);
                 self.job = None;
                 let (level, text) = if dry_run { super::jobs::dry_run_notice(&outcome) } else { super::jobs::notice(&outcome, size) };
                 self.toast(level, text);
+                let (kind, lines) = super::jobs::details(&outcome, size, backend);
+                let title = super::jobs::needs_reading(&outcome);
+                match self.tabs.get_mut(self.active).map(|t| &mut t.kind) {
+                    Some(TabKind::Query(q)) => {
+                        q.log_styled(kind, lines);
+                        q.messages_scroll = usize::MAX;
+                        if title.is_some() {
+                            q.show(q.results.len());
+                        }
+                    }
+                    _ if self.overlay.is_none() && title.is_some() => {
+                        let footer = "y copy · j/k scroll · esc close".into();
+                        let (title, text) = (title.unwrap_or_default(), plain(&lines));
+                        self.overlay = Some(Overlay::Text(TextView { title, text, scroll: 0, hscroll: 0, footer, styled: lines }));
+                    }
+                    _ => {}
+                }
                 if let Some(conn) = refresh.filter(|c| self.conn(*c).is_some()) {
                     self.load_catalog(conn);
                 }

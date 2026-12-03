@@ -47,6 +47,43 @@ pub struct Message {
     pub kind: MessageKind,
     pub text: String,
     pub at: chrono::DateTime<chrono::Local>,
+    /// `text` in coloured pieces, one entry per line; empty for a plain message.
+    pub styled: Vec<Vec<(Tone, String)>>,
+}
+
+/// The colour of a piece of a styled message, taken from the theme when it is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Text,
+    Muted,
+    Warning,
+    Error,
+    Info,
+    Sql(Backend),
+}
+
+/// The plain text of styled lines.
+pub fn plain(lines: &[Vec<(Tone, String)>]) -> String {
+    lines.iter().map(|l| l.iter().map(|(_, t)| t.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
+pub fn paint(line: &[(Tone, String)], theme: &Theme) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (tone, text) in line {
+        let color = match tone {
+            Tone::Sql(backend) => {
+                spans.extend(highlight_spans(text, *backend, theme));
+                continue;
+            }
+            Tone::Text => theme.fg,
+            Tone::Muted => theme.muted,
+            Tone::Warning => theme.warning,
+            Tone::Error => theme.error,
+            Tone::Info => theme.info,
+        };
+        spans.push(Span::styled(text.clone(), Style::default().fg(color)));
+    }
+    spans
 }
 
 pub struct Running {
@@ -121,9 +158,16 @@ impl QueryTab {
     }
 
     pub fn log(&mut self, kind: MessageKind, text: impl Into<String>) {
-        self.messages.push(Message { kind, text: text.into(), at: chrono::Local::now() });
+        self.messages.push(Message { kind, text: text.into(), at: chrono::Local::now(), styled: Vec::new() });
         if self.messages.len() > 2000 {
             self.messages.drain(..500);
+        }
+    }
+
+    pub fn log_styled(&mut self, kind: MessageKind, lines: Vec<Vec<(Tone, String)>>) {
+        self.log(kind, plain(&lines));
+        if let Some(m) = self.messages.last_mut() {
+            m.styled = lines;
         }
     }
 

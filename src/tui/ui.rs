@@ -476,8 +476,14 @@ fn draw_messages(buf: &mut Buffer, area: Rect, q: &mut QueryTab, theme: &Theme) 
             MessageKind::Notice => (icons::get().notice, theme.warning),
             MessageKind::Error => (icons::get().error, theme.error),
         };
-        for (i, l) in m.text.lines().enumerate() {
-            let prefix = if i == 0 { format!("{} {icon} ", m.at.format("%H:%M:%S")) } else { " ".repeat(11) };
+        let prefix = |i: usize| if i == 0 { format!("{} {icon} ", m.at.format("%H:%M:%S")) } else { " ".repeat(11) };
+        for (i, l) in m.styled.iter().enumerate() {
+            let mut spans = vec![Span::styled(prefix(i), Style::default().fg(if i == 0 { color } else { theme.muted }))];
+            spans.extend(paint(l, theme));
+            lines.push(Line::from(spans));
+        }
+        for (i, l) in m.text.lines().enumerate().filter(|_| m.styled.is_empty()) {
+            let prefix = prefix(i);
             lines.push(Line::from(vec![
                 Span::styled(prefix, Style::default().fg(if i == 0 { color } else { theme.muted })),
                 Span::styled(l.to_string(), Style::default().fg(if matches!(m.kind, MessageKind::Error) { theme.error } else { theme.fg })),
