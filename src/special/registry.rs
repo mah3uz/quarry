@@ -26,6 +26,8 @@ pub(super) static COMMANDS: &[CommandSpec] = &[
     cmd(&["\\echo"], "\\echo text", "Print text.", General, ALL),
     cmd(&["\\e", "\\edit"], "\\e [file] | query \\e", "Edit the query buffer (or a file) in $EDITOR.", General, ALL),
     cmd(&["\\i", "source", "\\ir", "\\.", ".read"], "\\i [options] file", "Execute statements from a file (.gz, .zst, .tar too); options: --dry-run, --from-line N, -1 (one transaction), --transaction-size N, --no-transaction.", General, ALL),
+    cmd(&["\\set"], "\\set NAME [value]", "Set a psql variable; ON_ERROR_STOP on|off stops or continues after an error, the others are accepted and ignored.", General, PG),
+    cmd(&["\\unset"], "\\unset NAME", "Unset a psql variable (ON_ERROR_STOP: continue after errors, as psql does).", General, PG),
     cmd(&["\\history"], "\\history [n]", "Show the last n queries.", General, ALL),
     cmd(&["\\llm", "\\ai"], "\\llm question", "Ask the configured model (quarry --setup-llm) to write SQL for this database; the SQL is put in the prompt for review.", Query, ALL),
     cmd(&["\\theme"], "\\theme [name]", "List themes, or switch to one.", General, ALL),

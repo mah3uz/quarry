@@ -30,6 +30,12 @@ as special commands when they appear between statements. Everything else is sent
 SQL. Word forms such as `use db` are sent as SQL there too. A `\q` stops the script. `\i file` in the
 REPL runs a file the same way.
 
+On Postgres, `\set ON_ERROR_STOP on` at the top of a psql script is accepted (quarry stops at the
+first error anyway), and `\set ON_ERROR_STOP off` makes the script carry on after a failing
+statement from there to its end, like `--continue-on-error`. `\unset ON_ERROR_STOP` does the same
+as `off`, as in psql. Other psql variables (`ECHO`, `QUIET`, `VERBOSITY`, and so on) are accepted and
+ignored; quarry does not substitute `:name`.
+
 Results of statements that return rows (a `SELECT` in the script) are printed as they are for `-e`.
 Other statements run silently, and the script ends with one summary line: statements, rows, how it
 was committed. Without a terminal on stderr, a script that succeeds prints no summary.
@@ -59,11 +65,13 @@ refused with a pointer to `pg_restore`.
 leaves the database as it was. A script that has its own `BEGIN`/`COMMIT`, or a statement that
 can't run in a transaction (`VACUUM`, `CREATE INDEX CONCURRENTLY`, `CREATE DATABASE`), runs each
 statement on its own instead, and the summary says why. A script piped on stdin is first
-copied to a private temporary file (shown as "Reading stdin…" when it takes a moment, and removed
-when quarry exits, however it exits), then checked and run exactly like `-f`, so it gets the same
+copied to a private temporary file in `$TMPDIR` (`/tmp` by default, which is often RAM-backed;
+shown as "Reading stdin…" when it takes a moment, and removed when quarry exits, however it
+exits), and if that disk is nearly full quarry stops with a message instead of filling it. The
+copy is then checked and run exactly like `-f`, so it gets the same
 transaction and the same speed: 20,000 piped `INSERT`s into Postgres take about as long as with
 `-f`, instead of a disk flush per statement. Pass `--no-transaction` to stream stdin as it arrives
-instead, without the copy. MySQL can't roll back DDL: quarry turns autocommit
+instead, without the copy; `-f FILE` also avoids it, and `TMPDIR` points it at a bigger disk. MySQL can't roll back DDL: quarry turns autocommit
 off and commits at each DDL statement and at the end.
 
 | Option | Commits |

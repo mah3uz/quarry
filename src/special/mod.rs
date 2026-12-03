@@ -130,6 +130,10 @@ pub enum Special {
     ReadOnly(Option<bool>),
     /// `\tui`
     Tui,
+    /// `\set NAME [value]` (Postgres)
+    Set { name: String, value: Option<String> },
+    /// `\unset NAME` (Postgres)
+    Unset { name: String },
     /// `\export format file query` — write a query's full result to a file.
     Export { format: TableFormat, path: String, query: String },
     /// `\dump [file] [table …] [options]` — write a SQL script of the database.

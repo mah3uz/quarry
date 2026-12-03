@@ -380,6 +380,11 @@ fn parse_backslash(rest: &str, backend: Backend) -> Option<Parsed> {
         "explain" => return Some(explain(args)),
         "readonly" => return Some(bool_opt(args, "\\readonly [on|off]").map(Special::ReadOnly)),
         "tui" => Special::Tui,
+        "set" if backend == Backend::Postgres => return Some(set_var(args)),
+        "unset" if backend == Backend::Postgres => match take_word(args).filter(|(n, _)| !n.is_empty()) {
+            Some((name, _)) => Special::Unset { name },
+            None => return Some(Err("missing variable name (usage: \\unset NAME)".into())),
+        },
         "export" => return Some(export(args)),
         "dump" => return Some(super::transfer::parse_dump(args).map(Special::Dump)),
         "copy" => return Some(super::transfer::parse_copy(args).map(Special::Copy)),
@@ -395,6 +400,17 @@ fn parse_backslash(rest: &str, backend: Backend) -> Option<Parsed> {
         }
         other => return Some(Err(format!("unknown command \\{other}; type \\? for help"))),
     }))
+}
+
+/// psql accepts any variable name, so only `ON_ERROR_STOP`'s value is checked.
+fn set_var(args: &str) -> Parsed {
+    const USAGE: &str = "usage: \\set NAME [value]";
+    let (name, rest) = take_word(args).filter(|(n, _)| !n.is_empty()).ok_or_else(|| format!("missing variable name ({USAGE})"))?;
+    let value = take_word(rest).map(|(w, _)| w);
+    if name == "ON_ERROR_STOP" && !value.as_deref().is_some_and(|v| parse_bool(v).is_some()) {
+        return Err("ON_ERROR_STOP expects on or off (usage: \\set ON_ERROR_STOP on|off)".into());
+    }
+    Ok(Special::Set { name, value })
 }
 
 fn delimiter(args: &str) -> Parsed {
