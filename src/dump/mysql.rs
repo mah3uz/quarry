@@ -214,10 +214,10 @@ impl Dumper<'_> {
     }
 
     async fn data(&mut self, table: &str) -> DbResult<()> {
-        let cols: Vec<(String, String)> = self
+        let cols: Vec<(String, String, String)> = self
             .conn
             .exec(
-                "SELECT COLUMN_NAME, EXTRA FROM information_schema.COLUMNS \
+                "SELECT COLUMN_NAME, EXTRA, DATA_TYPE FROM information_schema.COLUMNS \
                  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
                 (table,),
             )
@@ -225,8 +225,17 @@ impl Dumper<'_> {
             .map_err(my_err)?;
         let generated =
             |extra: &str| ["VIRTUAL GENERATED", "STORED GENERATED", "PERSISTENT GENERATED"].iter().any(|g| extra.contains(g));
-        let complete = cols.iter().any(|(_, e)| generated(e) || e.contains("INVISIBLE"));
-        let names: Vec<String> = cols.iter().filter(|(_, e)| !generated(e)).map(|(n, _)| ident(n)).collect();
+        let complete = cols.iter().any(|(_, e, _)| generated(e) || e.contains("INVISIBLE"));
+        let names: Vec<String> = cols.iter().filter(|(_, e, _)| !generated(e)).map(|(n, _, _)| ident(n)).collect();
+        // A FLOAT's own text form has 6 digits; as a DOUBLE it prints enough to reload to the same float.
+        let select: Vec<String> = cols
+            .iter()
+            .filter(|(_, e, _)| !generated(e))
+            .map(|(n, _, t)| match t.eq_ignore_ascii_case("float") {
+                true => format!("{} + 0e0", ident(n)),
+                false => ident(n),
+            })
+            .collect();
         if names.is_empty() {
             return Ok(());
         }
@@ -238,7 +247,7 @@ impl Dumper<'_> {
         self.banner("Dumping data for table", table)?;
 
         let per_insert = self.opts.rows_per_insert.max(1);
-        let mut qr = self.conn.query_iter(format!("SELECT {list} FROM {}", ident(table))).await.map_err(my_err)?;
+        let mut qr = self.conn.query_iter(format!("SELECT {} FROM {}", select.join(","), ident(table))).await.map_err(my_err)?;
         let kinds: Vec<Kind> = qr.columns().map(|c| c.iter().map(kind).collect()).unwrap_or_default();
         let mut row_buf = Vec::new();
         let (mut stmt_rows, mut stmt_len) = (0usize, 0usize);

@@ -275,3 +275,39 @@ async fn mysql_dump_honours_the_table_filter_and_schema_or_data_only() {
     q(&mut c, &format!("DROP DATABASE {src}")).await;
     q(&mut c, &format!("DROP DATABASE {dst}")).await;
 }
+
+#[tokio::test]
+async fn mysql_dump_reloads_float_and_double_bit_for_bit() {
+    let Some(mut c) = admin_or_skip().await else { return };
+    let (src, dst) = ("quarry_test_dump_float_src", "quarry_test_dump_float_dst");
+    recreate(&mut c, src).await;
+    recreate(&mut c, dst).await;
+    q(&mut c, &format!("USE {src}")).await;
+    q(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, f FLOAT, fu FLOAT UNSIGNED, fp FLOAT(10,2), d DOUBLE, n DECIMAL(40,20))").await;
+    q(
+        &mut c,
+        "INSERT INTO t VALUES
+         (1, 123456789, 16777217, 12345678.9, 1.7976931348623157e308, 12345678901234567890.12345678901234567891),
+         (2, 0.1, 0.1, -1234.56, -2.2250738585072014e-308, -0.00000000000000000001),
+         (3, 3.40282346e38, 3.40282346e38, 0, 0.1, 0),
+         (4, -1.17549435e-38, 1.17549435e-38, 1.5, 1.0000000000000002, 1),
+         (5, 1e-45, 1e-45, NULL, 1e-300, NULL),
+         (6, -3.40282346e38, 1.2345678, 99999999.99, 123456789.12345678, 0.5)",
+    )
+    .await;
+
+    let (path, _, _, _) = dump_to_file(src, &DumpOptions::default(), "quarry_test_dump_float").await;
+    if load_with_mysql_client(&path, dst) {
+        let cols = "id, f + 0e0, d + 0e0, n, fu + 0e0, fp + 0e0";
+        let a = rows(&mut c, &format!("SELECT {cols} FROM {src}.t ORDER BY id")).await;
+        let b = rows(&mut c, &format!("SELECT {cols} FROM {dst}.t ORDER BY id")).await;
+        assert_eq!(a, b, "FLOAT and DOUBLE values change on reload");
+        let first = rows(&mut c, &format!("SELECT f + 0e0, fu + 0e0 FROM {dst}.t WHERE id = 1")).await;
+        assert_eq!(first[0][0].display(), "123456792.0");
+        assert_eq!(first[0][1].display(), "16777216.0");
+        assert_same_table(&mut c, src, dst, "t").await;
+    }
+    let _ = std::fs::remove_file(&path);
+    q(&mut c, &format!("DROP DATABASE {src}")).await;
+    q(&mut c, &format!("DROP DATABASE {dst}")).await;
+}
