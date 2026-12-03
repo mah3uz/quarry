@@ -4,6 +4,59 @@ What changed in each release of quarry, newest first. Each release's section is 
 
 ## Unreleased
 
+### Added
+
+- **Compressed dumps load directly.** `\i`, `-f` and piped input read `.sql.gz`, `.sql.zst`, and a `.sql` inside a
+  `.tar`, `.tar.gz` or `.tar.zst`, detected from the file's first bytes rather than its name. A pg_dump custom-format
+  archive is recognised and you're told to use `pg_restore`.
+- **Imports show where they are.** A bar with percent, MB/s and ETA, the table being loaded, rows, statements and
+  errors; a summary when it ends; on a failure, the file and line, the error, the statement, what state the database
+  was left in and how to go on.
+- **Imports are safe by default.** On Postgres and SQLite a script runs in one transaction and an error rolls it all
+  back, unless the script manages its own transactions or holds a statement that can't run in one (then quarry says
+  so). On MySQL, which can't roll back DDL, autocommit is off and quarry tells you what remains. `--single-transaction`
+  (`-1`), `--transaction-size N` and `--no-transaction` choose otherwise; `--continue-on-error` skips failing
+  statements, with a savepoint each on Postgres. `--dry-run` counts the statements without running them, and
+  `--from-line N` resumes a run that stopped. `\i` takes the same options.
+- **pg_dump output loads.** Its `COPY … FROM stdin` blocks stream into the server, and the `\restrict` lines pg_dump 18
+  writes are accepted.
+- **`\dump` and `--dump` write a SQL script of a database:** schema and data from a consistent snapshot, for the whole
+  database or chosen tables, schema or data only, compressed when the name ends in `.gz` or `.zst`. The script loads
+  with quarry and with `psql`, `mysql` or `sqlite3`. On Postgres it covers schemas, types, sequences, functions,
+  tables (partitioned and inherited too), views, materialized views, constraints, indexes, triggers, policies and
+  comments; ownership, grants and roles are left out and the script says so.
+- **`\copy` on Postgres**, as in psql: a table or a query to or from a file, compressed or not, or stdin/stdout.
+- **The TUI imports, exports and dumps.** <kbd>Alt</kbd>+<kbd>I</kbd>, <kbd>Alt</kbd>+<kbd>D</kbd>, and <kbd>e</kbd>,
+  <kbd>I</kbd>, <kbd>D</kbd> in the explorer open one dialog each. The job runs on a connection of its own while you
+  keep working, shows its progress in the status bar, and <kbd>Alt</kbd>+<kbd>K</kbd> cancels it; the full outcome
+  appears in Messages.
+
+### Changed
+
+- **Scripts run much faster.** Each statement used to start two `tput` processes when quarry wasn't on a terminal,
+  and the whole script was split again for every line read. 20,000 INSERTs into Postgres took 69 s and take 0.3 s now;
+  statements are pipelined on Postgres and sent several at a time on MySQL. Memory no longer grows with the file.
+- **A script that fails part-way leaves nothing behind** on Postgres and SQLite (see above). Piped input is saved to
+  a private temporary file first, so it gets the same treatment as `-f`.
+- **A script asks once about destructive statements.** Instead of a question for every `DROP`, `\i` lists them and asks
+  one time.
+- **`\export` streams to the file and compresses** by the extension, writes to a temporary file that only replaces
+  yours when it's complete, and shows progress.
+- **<kbd>Ctrl</kbd>+<kbd>X</kbd> in the TUI opens the Export dialog**, which runs the query again into the file, instead
+  of saving the rows the grid happens to show.
+
+### Fixed
+
+- **mysqldump files load completely.** Statements inside `/*! … */` were treated as comments and dropped: foreign key
+  checks stayed on (ERROR 1824 for a table that references one created later), and every view, trigger and routine was
+  silently skipped. `DELIMITER ;` failed with "missing delimiter". A `` DEFINER=`root`@`localhost` `` left a quote open
+  that swallowed the rest of the file. Binary columns, which mysqldump writes as raw bytes, are sent exactly instead of
+  failing the whole file as not UTF-8.
+- **Triggers in sqlite3 dumps load.** A trigger that wasn't the first statement of the file was cut at the first `;` of
+  its body.
+- **`\export` wrote only the first 1,000 rows** when you answered No to the "Fetch all?" question in a terminal, and
+  said it had succeeded.
+
 ## 0.2.0 - 2026-10-07 01:59 +06:00
 
 ### Added
