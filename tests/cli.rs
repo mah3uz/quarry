@@ -1186,6 +1186,11 @@ fn copy_from_a_terminal_cancelled_leaves_the_next_line_to_the_prompt() {
     tmux(&["new-session", "-d", "-s", "q", "-x", "150", "-y", "40", &run]);
     let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
     pause(2000);
+    for line in ["\\copy t from stdin", "5", "6", "\\."] {
+        tmux(&["send-keys", "-t", "q", "-l", line]);
+        tmux(&["send-keys", "-t", "q", "Enter"]);
+        pause(500);
+    }
     tmux(&["send-keys", "-t", "q", "-l", "\\copy t from stdin"]);
     tmux(&["send-keys", "-t", "q", "Enter"]);
     pause(1000);
@@ -1207,5 +1212,5 @@ fn copy_from_a_terminal_cancelled_leaves_the_next_line_to_the_prompt() {
     let rows = tsv(&db, "select count(*) from t");
     drop_databases(&admin, &[&name]);
     assert_eq!(std::fs::read_to_string(&after).unwrap_or_default(), "42\n", "the prompt never got the line:\n{screen}");
-    assert_eq!(rows, "count\n0\n", "the cancelled copy kept nothing");
+    assert_eq!(rows, "count\n2\n", "the typed rows up to \\. and none of the cancelled copy");
 }
