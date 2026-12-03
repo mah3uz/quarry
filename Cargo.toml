@@ -20,6 +20,7 @@ cliclack = "0.5.6"
 crossterm = "0.29.0"
 csv = "1.4.0"
 dirs = "7.0.0"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 futures-util = "0.3.34"
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal", "rustls-tls"] }
 nu-ansi-term = "0.50"
@@ -33,6 +34,7 @@ rustls-native-certs = "0.8.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 shell-words = "1.1.1"
+tar = "0.4.46"
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1"] }
 tokio-postgres-rustls = "0.14.0"
@@ -44,6 +46,7 @@ ureq = { version = "3.4.2", features = ["json"] }
 url = "2.5.8"
 webpki-roots = "1.0.9"
 which = "8.0.6"
+zstd = "0.14.5"
 
 [profile.dev]
 debug = "line-tables-only"
