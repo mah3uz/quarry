@@ -126,6 +126,30 @@ fn verb(sql: &str) -> String {
     classify::main_verb(sql, B).unwrap_or_default()
 }
 
+fn run_batch(conn: &rusqlite::Connection, statements: &[Vec<u8>]) -> Batch {
+    let mut out = Batch::default();
+    for s in statements {
+        let step = std::str::from_utf8(s).map_err(|e| DbError::query(e.to_string())).and_then(|sql| {
+            let mut stmt = conn.prepare(sql).map_err(|e| lite_err_in(e, Some(sql)))?;
+            if stmt.column_count() == 0 {
+                stmt.raw_execute().map_err(lite_err)?;
+            } else {
+                let mut rows = stmt.raw_query();
+                while rows.next().map_err(lite_err)?.is_some() {}
+            }
+            Ok(())
+        });
+        match step {
+            Ok(()) => out.done.push(Summary { rows_affected: Some(conn.changes()), ..Default::default() }),
+            Err(e) => {
+                out.error = Some(e);
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn run(conn: &rusqlite::Connection, sql: &str, tx: &mpsc::Sender<ExecEvent>) -> DbResult<()> {
     let done = |status: String, rows: Option<u64>| {
         let summary = Summary { status: Some(status), rows_affected: rows, ..Default::default() };
@@ -710,6 +734,14 @@ impl LiteConn {
         let sql = sql.to_string();
         let tx = tx.clone();
         self.call(move |lite| run(&lite.conn, &sql, &tx)).await?
+    }
+
+    pub async fn execute_batch(&mut self, statements: &[&[u8]]) -> Batch {
+        let statements: Vec<Vec<u8>> = statements.iter().map(|s| s.to_vec()).collect();
+        match self.call(move |lite| run_batch(&lite.conn, &statements)).await {
+            Ok(batch) => batch,
+            Err(e) => Batch { error: Some(e), ..Batch::default() },
+        }
     }
 
     pub fn cancel_handle(&self) -> CancelHandle {
