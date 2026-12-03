@@ -70,8 +70,7 @@ fn draw(state: &Mutex<Progress>, stop: &AtomicBool, palette: &Palette) {
     loop {
         let cols = crossterm::terminal::size().map_or(80, |(c, _)| c as usize).max(2);
         let mut frame = String::from("\x1b[?2026h");
-        frame.push_str(&rewind(&drawn, cols));
-        frame.push_str("\x1b[J");
+        frame.push_str(&erase(&drawn, cols));
         let stopping = stop.load(Ordering::Relaxed);
         if !stopping {
             let p = state.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -92,15 +91,15 @@ fn draw(state: &Mutex<Progress>, stop: &AtomicBool, palette: &Palette) {
     }
 }
 
-/// Moves the cursor from the end of the drawn lines back to their start. Terminals reflow
-/// lines on resize, so a line drawn wider than the terminal now is takes several rows.
-fn rewind(drawn: &[usize], cols: usize) -> String {
+/// Clears the drawn lines from the last row up, leaving the cursor where the first began.
+/// Terminals reflow lines on resize, so a line wider than the terminal now takes several rows.
+/// Row by row because tmux moves the screen into the scrollback when one erase clears it all.
+fn erase(drawn: &[usize], cols: usize) -> String {
     let rows: usize = drawn.iter().map(|w| w.div_ceil(cols).max(1)).sum();
-    match rows {
-        0 => String::new(),
-        1 => "\r".into(),
-        n => format!("\r\x1b[{}A", n - 1),
+    if rows == 0 {
+        return String::new();
     }
+    format!("\r\x1b[2K{}", "\x1b[A\x1b[2K".repeat(rows - 1))
 }
 
 /// A transfer's speed, averaged over a few seconds so the rate and ETA don't jitter.
@@ -853,11 +852,16 @@ mod tests {
     }
 
     #[test]
-    fn rewinding_counts_the_rows_a_resize_reflowed_lines_into() {
-        assert_eq!(rewind(&[], 80), "");
-        assert_eq!(rewind(&[70], 80), "\r");
-        assert_eq!(rewind(&[70, 70, 30], 80), "\r\x1b[2A");
-        assert_eq!(rewind(&[79, 60, 0], 40), "\r\x1b[4A", "79 and 60 columns take two rows each at 40");
+    fn erasing_clears_the_rows_a_resize_reflowed_lines_into() {
+        let rows = |drawn: &[usize], cols| {
+            let e = erase(drawn, cols);
+            assert!(e.is_empty() || e.starts_with("\r"), "from the start of the row");
+            (e.matches("\x1b[2K").count(), e.matches("\x1b[A").count())
+        };
+        assert_eq!(rows(&[], 80), (0, 0));
+        assert_eq!(rows(&[70], 80), (1, 0));
+        assert_eq!(rows(&[70, 70, 30], 80), (3, 2));
+        assert_eq!(rows(&[79, 60, 0], 40), (5, 4), "79 and 60 columns take two rows each at 40");
     }
 
     #[test]
