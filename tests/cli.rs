@@ -463,3 +463,81 @@ fn default_config_prints_a_file_that_parses_to_the_defaults() {
     assert!(text.contains("[main]") && text.contains("# [keys]"));
     assert_eq!(quarry::config::Config::parse(&text).unwrap(), quarry::config::Config::default());
 }
+
+fn export_db(name: &str, rows: u32) -> String {
+    let db = temp_db(name);
+    let sql = format!(
+        "create table t (id integer primary key, name text);\ninsert into t with recursive s(n) as (select 1 union all select n + 1 from s where n < {rows}) select n, 'row ' || n from s;\n"
+    );
+    let o = quarry(&[&db], Some(&sql));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    db
+}
+
+fn export_to(db: &str, format: &str, file: &std::path::Path, query: &str) -> Output {
+    let script = format!("\\export {format} {} {query}\n", file.display());
+    quarry(&[db], Some(&script))
+}
+
+#[test]
+fn export_writes_every_row_not_just_the_row_limit() {
+    let db = export_db("export-all", 5000);
+    let dir = test_dir("export-all");
+    let file = dir.join("t.csv");
+    let o = export_to(&db, "csv", &file, "select * from t");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(text.lines().count(), 5001);
+    assert_eq!(text.lines().next(), Some("id,name"));
+    assert!(stdout(&o).contains("Exported"), "{}", stdout(&o));
+}
+
+#[test]
+fn export_compresses_by_extension() {
+    use std::io::Read;
+    let db = export_db("export-comp", 5000);
+    let dir = test_dir("export-comp");
+    let plain = dir.join("t.csv");
+    assert!(export_to(&db, "csv", &plain, "select * from t").status.success());
+    let want = std::fs::read(&plain).unwrap();
+    assert!(want.len() > 40_000);
+
+    let gz = dir.join("t.csv.gz");
+    assert!(export_to(&db, "csv", &gz, "select * from t").status.success());
+    let mut got = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(&gz).unwrap()).read_to_end(&mut got).unwrap();
+    assert_eq!(got, want);
+
+    let zst = dir.join("t.csv.zst");
+    assert!(export_to(&db, "csv", &zst, "select * from t").status.success());
+    let got = zstd::decode_all(std::fs::File::open(&zst).unwrap()).unwrap();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn export_of_a_failing_query_leaves_no_file_and_keeps_an_existing_one() {
+    let db = export_db("export-fail", 10);
+    let dir = test_dir("export-fail");
+    let file = dir.join("t.csv");
+    let o = export_to(&db, "csv", &file, "select * from nope");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("nope"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!file.exists(), "a failed export must not create the file");
+    let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n != "config").collect();
+    assert!(leftovers.is_empty(), "no partial file left: {leftovers:?}");
+
+    std::fs::write(&file, "keep me").unwrap();
+    export_to(&db, "csv", &file, "select * from nope");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep me");
+}
+
+#[test]
+fn export_jsonl_is_one_object_per_row() {
+    let db = export_db("export-jsonl", 50);
+    let dir = test_dir("export-jsonl");
+    let file = dir.join("t.jsonl");
+    assert!(export_to(&db, "jsonl", &file, "select * from t").status.success());
+    let text = std::fs::read_to_string(&file).unwrap();
+    let rows: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows.len(), 50);
+    assert_eq!(rows[6], serde_json::json!({"id": 7, "name": "row 7"}));
+}

@@ -83,7 +83,7 @@ as SQL, as MySQL users expect.
 | `\o [-o] file` | `\once`, `.once` | Write the next result to a file instead of the screen |
 | `\\| command` | `\pipe_once` | Pipe the next result to a shell command |
 | `query \clip` | | Copy the query (or the last one) to the clipboard |
-| `\export format file query` | | Write a query's complete result to a file in any format |
+| `\export format file query` | | Write a query's complete result to a file in any format. Never limited by `row_limit`. A name ending in `.gz` or `.zst` is compressed. CSV, TSV, JSON, JSON Lines, HTML and SQL formats stream to the file as rows arrive; table formats (`ascii`, `psql`, `rounded`, ...) size their columns from the whole result, so they hold it in memory. Shows progress, replaces an existing file only when it succeeds, and Ctrl-C leaves no partial file |
 
 ## Running queries
 

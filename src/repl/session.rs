@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use super::editing::SharedEdit;
 use super::highlight::highlight;
 use super::prompt::{PromptInfo, human_duration};
+use super::progress::{ProgressView, render_outcome};
 use super::style::Palette;
 use crate::complete::{CompleteOptions, Completer, Extras, KeywordCasing};
 use crate::config::Config;
@@ -18,6 +19,7 @@ use crate::conn::ConnSpec;
 use crate::conn::ssh::Tunnel;
 use crate::db::{Backend, Catalog, Column, Connection, DbError, ErrorKind, ExecEvent, Notice, PlanNode, Row, Summary};
 use crate::output::sink::Sinks;
+use crate::progress::{Failure, Outcome as TransferOutcome, OutcomeKind, Progress, TransferKind};
 use crate::output::{self, Expanded, OutputOptions, TableFormat, pager};
 use crate::special::favorites::Favorites;
 use crate::special::{self, Special, Titled, introspect};
@@ -1012,32 +1014,141 @@ impl Session {
 
     fn export(&mut self, format: TableFormat, path: &str, query: &str) {
         let started = Instant::now();
-        let outcome = self.execute_streaming(query, None);
-        if let Err(e) = &outcome.result {
-            eprint!("{}", format_error(e, query, self.conn.backend(), &self.palette));
-            self.count_error();
-            return;
-        }
+        let dest = crate::conn::url::expand_tilde(path);
+        let mut out = match crate::output::file::FileOut::create(&dest, true) {
+            Ok(o) => o,
+            Err(e) => return self.fail(&format!("{}: {e}", dest.display())),
+        };
         let mut opts = self.plain_opts();
         opts.format = format;
         opts.expanded = Expanded::Off;
         opts.max_field_width = None;
-        let mut text = String::new();
-        let mut rows = 0;
-        for b in outcome.blocks.iter().filter(|b| !b.columns.is_empty()) {
-            text.push_str(&output::render(&b.columns, &b.rows, &opts));
-            rows += b.rows.len();
+        let source = truncate_sql(&query.split_whitespace().collect::<Vec<_>>().join(" "), 48);
+        let view = ProgressView::start(Progress::new(TransferKind::Export, source, dest.display().to_string()), self.palette.clone());
+        let cancel = self.conn.cancel_handle();
+        let conn = &mut self.conn;
+        let stream_rows = format.is_machine();
+        let (result, cancelled, write_err, rows) = self.rt.block_on(async {
+            let (tx, mut rx) = mpsc::channel::<ExecEvent>(32);
+            let exec = async move {
+                let tx = tx;
+                conn.execute(query, &tx).await
+            };
+            tokio::pin!(exec);
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
+            let mut result = None;
+            let mut rx_open = true;
+            let mut cancelled = false;
+            let mut write_err: Option<std::io::Error> = None;
+            let mut stream: Option<output::Stream> = None;
+            let mut blocks: Vec<(Vec<Column>, Vec<Row>)> = Vec::new();
+            let mut rows = 0u64;
+            loop {
+                tokio::select! {
+                    r = &mut exec, if result.is_none() => result = Some(r),
+                    ev = rx.recv(), if rx_open => match ev {
+                        None => rx_open = false,
+                        Some(ExecEvent::Columns(columns)) => {
+                            if write_err.is_some() {
+                                continue;
+                            }
+                            if stream_rows {
+                                let ended = stream.take().map(output::Stream::close).unwrap_or_default();
+                                let (next, head) = output::Stream::open(columns, opts.clone());
+                                stream = Some(next);
+                                if let Err(e) = out.write_all((ended + &head).as_bytes()) {
+                                    write_err = Some(e);
+                                }
+                            } else {
+                                blocks.push((columns, Vec::new()));
+                            }
+                        }
+                        Some(ExecEvent::Rows(mut batch)) => {
+                            if write_err.is_some() {
+                                continue;
+                            }
+                            rows += batch.len() as u64;
+                            if stream_rows {
+                                let part = stream.as_mut().map(|s| s.rows(&batch)).unwrap_or_default();
+                                if let Err(e) = out.write_all(part.as_bytes()) {
+                                    write_err = Some(e);
+                                }
+                            } else if let Some((_, r)) = blocks.last_mut() {
+                                r.append(&mut batch);
+                            }
+                            let bytes = out.written();
+                            view.update(|p| {
+                                p.rows = rows;
+                                p.bytes = bytes;
+                            });
+                            if write_err.is_some() {
+                                let _ = cancel.cancel().await;
+                            }
+                        }
+                        Some(_) => {}
+                    },
+                    _ = &mut ctrl_c, if !cancelled => {
+                        cancelled = true;
+                        let _ = cancel.cancel().await;
+                    }
+                }
+                if result.is_some() && !rx_open {
+                    break;
+                }
+            }
+            if write_err.is_none() {
+                let tail = match stream {
+                    Some(s) => s.close(),
+                    None => blocks.iter().filter(|(c, _)| !c.is_empty()).map(|(c, r)| output::render(c, r, &opts)).collect(),
+                };
+                if let Err(e) = out.write_all(tail.as_bytes()) {
+                    write_err = Some(e);
+                }
+            }
+            (result.unwrap_or(Ok(())), cancelled, write_err, rows)
+        });
+        let bytes = out.written();
+        view.update(|p| {
+            p.rows = rows;
+            p.bytes = bytes;
+        });
+        let progress = view.finish();
+        let width = terminal_width();
+        let failed = |message: String, code: Option<String>, state: &str| {
+            OutcomeKind::Failed(Failure {
+                location: Some(dest.display().to_string()),
+                statement_index: None,
+                code,
+                message,
+                statement: None,
+                statement_line: None,
+                state: state.to_string(),
+                hint: None,
+            })
+        };
+        let kept = if dest.exists() { "The existing file was left as it was." } else { "No file was written." };
+        let kind = if cancelled {
+            OutcomeKind::Cancelled { state: kept.to_string(), resume_hint: None }
+        } else if let Some(e) = write_err {
+            failed(e.to_string(), None, kept)
+        } else if let Err(e) = result {
+            drop(out);
+            eprint!("{}", format_error(&e, query, self.conn.backend(), &self.palette));
+            self.count_error();
+            return self.msg(&self.palette.muted(kept));
+        } else {
+            match out.finish() {
+                Ok(_) => OutcomeKind::Done { objects: None, transactions: None },
+                Err(e) => failed(e.to_string(), None, kept),
+            }
+        };
+        let ok = matches!(kind, OutcomeKind::Done { .. });
+        if !ok {
+            self.count_error();
         }
-        let dest = crate::conn::url::expand_tilde(path);
-        match write_private(&dest, &text) {
-            Ok(()) => self.msg(&self.palette.success(&format!(
-                "Exported {rows} rows to {} ({}) in {}",
-                dest.display(),
-                format.name(),
-                human_duration(started.elapsed())
-            ))),
-            Err(e) => self.fail(&format!("{}: {e}", dest.display())),
-        }
+        let outcome = TransferOutcome { progress, elapsed: started.elapsed(), result: kind };
+        self.msg(&render_outcome(&outcome, width, &self.palette));
     }
 }
 
