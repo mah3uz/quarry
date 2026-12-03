@@ -1119,8 +1119,9 @@ fn pad(s: &str, w: usize) -> String {
     if width >= w { s.to_string() } else { format!("{s}{}", " ".repeat(w - width)) }
 }
 
+// Not terminal::size(): without a tty it spawns `tput` twice per call.
 pub fn terminal_width() -> usize {
-    crossterm::terminal::size().map(|(w, _)| w as usize).unwrap_or(120).max(20)
+    crossterm::terminal::window_size().map(|s| s.columns as usize).unwrap_or(120).max(20)
 }
 
 fn truncate_sql(sql: &str, max: usize) -> String {

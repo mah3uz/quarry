@@ -19,7 +19,7 @@ pub fn page_or_print(text: &str, pager_cmd: Option<&str>, enabled: bool) {
 }
 
 fn exceeds_screen(text: &str) -> bool {
-    let Ok((cols, rows)) = crossterm::terminal::size() else {
+    let Ok(crossterm::terminal::WindowSize { columns: cols, rows, .. }) = crossterm::terminal::window_size() else {
         return false;
     };
     let (cols, rows) = (cols as usize, rows as usize);
