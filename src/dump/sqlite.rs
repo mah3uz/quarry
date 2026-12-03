@@ -63,6 +63,10 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+fn one_line(s: &str) -> String {
+    s.replace(['\n', '\r'], " ")
+}
+
 fn hex(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 2);
     for byte in b {
@@ -201,7 +205,7 @@ fn run(path: &Path, opts: &DumpOptions, tx: mpsc::Sender<Msg>) -> DbResult<DumpS
     let mut sink = Sink { tx, buf: Vec::new() };
     let mut summary = DumpSummary::default();
     let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-    sink.put(&format!("-- quarry dump of {file} (SQLite {})\n", rusqlite::version()))?;
+    sink.put(&format!("-- quarry dump of {} (SQLite {})\n", one_line(&file), rusqlite::version()))?;
     sink.put("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n")?;
 
     let mut writable = false;
@@ -446,6 +450,12 @@ mod tests {
         let (script, summary, seen) = run_dump(&src, &opts).await;
 
         assert!(script.starts_with("-- quarry dump of src.db (SQLite "));
+        let evil = dir.join("a\nDROP TABLE customers;\r.db");
+        std::fs::copy(&src, &evil).unwrap();
+        let (evil_script, ..) = run_dump(&evil, &opts).await;
+        let header = evil_script.lines().next().unwrap();
+        assert!(header.starts_with("-- quarry dump of a DROP TABLE customers; .db (SQLite "), "{header}");
+        assert!(!evil_script.lines().any(|l| l.starts_with("DROP TABLE customers;")), "a file name cannot inject SQL");
         assert!(!script.contains("unistr"));
         assert_eq!(script.matches("INSERT INTO \"big\" VALUES").count(), 13, "1234 rows at 100 per statement");
         assert!(script.contains("INSERT INTO \"orders\"(\"id\",\"customer_id\",\"total\") VALUES"), "generated columns omitted");
