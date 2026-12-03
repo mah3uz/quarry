@@ -221,6 +221,7 @@ fn make_session(
         history_snapshot: Vec::new(),
         saved_name: None,
         errors: Default::default(),
+        script_dirs: Vec::new(),
         config,
     }
 }
@@ -234,7 +235,7 @@ fn run_batch(session: &mut Session, args: &Args) -> ExitCode {
             schema_only: args.schema_only,
             data_only: args.data_only,
             rows_per_insert: args.rows_per_insert.map(Into::into),
-            overwrite: false,
+            overwrite: args.overwrite,
         };
         return status(session.dump_cmd(&dump));
     }

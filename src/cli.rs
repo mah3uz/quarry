@@ -80,6 +80,9 @@ pub struct Args {
     /// Write a SQL script of the database to FILE ('-' for stdout; .gz and .zst compress) and exit
     #[arg(long, value_name = "FILE", add = ArgValueCompleter::new(PathCompleter::file()))]
     pub dump: Option<PathBuf>,
+    /// With --dump: replace FILE if it exists
+    #[arg(long, requires = "dump")]
+    pub overwrite: bool,
     /// Dump only this table (repeatable)
     #[arg(long = "dump-table", value_name = "TABLE", action = ArgAction::Append, requires = "dump")]
     pub dump_table: Vec<String>,

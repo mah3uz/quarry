@@ -110,7 +110,17 @@ fn errors_fail_the_process_and_stop_the_script() {
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("missing"));
     let o = quarry(&[&db, "-e", "select count(*) from x"], None);
-    assert!(stdout(&o).ends_with("0\n"), "statement after the error must not run: {}", stdout(&o));
+    assert!(
+        stderr(&o).contains("no such table"),
+        "piped stdin is spooled and runs in one transaction like -f, so the failure rolled back the create table too: {}",
+        stdout(&o)
+    );
+
+    let db = temp_db("err-no-tx");
+    let o = quarry(&[&db, "--no-transaction"], Some("create table x (a int);\nselect * from missing;\ninsert into x values (1);\n"));
+    assert!(!o.status.success());
+    let o = quarry(&[&db, "-e", "select count(*) from x"], None);
+    assert!(stdout(&o).ends_with("0\n"), "--no-transaction runs each statement as it arrives, and the one after the error must not run: {}", stdout(&o));
 
     let dir = test_dir("err-file");
     let db = temp_db("err-file");
@@ -122,7 +132,7 @@ fn errors_fail_the_process_and_stop_the_script() {
     let o = quarry(&[&db, "-e", "select count(*) from x"], None);
     assert!(
         stderr(&o).contains("no such table"),
-        "a file runs in one transaction (unlike stdin, which runs as it arrives), so the failure rolled back the create table too: {}",
+        "a file runs in one transaction, so the failure rolled back the create table too: {}",
         stdout(&o)
     );
 }
@@ -381,6 +391,63 @@ fn include_runs_special_commands_like_a_script_file() {
     let o = quarry_in(&dir, &[dir.join("a.db").to_str().unwrap(), "-e", &include], "");
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(stdout(&o).contains("included"), "\\dt inside the file should list the new table: {}", stdout(&o));
+}
+
+#[test]
+fn ir_resolves_beside_the_script_that_contains_it() {
+    let dir = test_dir("ir");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/outer.sql"), "\\ir inner.sql\n").unwrap();
+    std::fs::write(dir.join("sub/inner.sql"), "create table beside (id integer);\n").unwrap();
+    let db = dir.join("a.db");
+    let outer = dir.join("sub/outer.sql");
+    let o = quarry_in(&dir, &[db.to_str().unwrap(), "-f", outer.to_str().unwrap()], "");
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = quarry_in(&dir, &[db.to_str().unwrap(), "-e", "\\dt"], "");
+    assert!(stdout(&o).contains("beside"), "\\ir inner.sql must find sub/inner.sql, not ./inner.sql: {}", stdout(&o));
+
+    std::fs::write(dir.join("sub/outer.sql"), "\\i inner.sql\n").unwrap();
+    let o = quarry_in(&dir, &[temp_db("ir-i").as_str(), "-f", outer.to_str().unwrap()], "");
+    assert!(!o.status.success(), "\\i stays relative to the current directory");
+}
+
+#[test]
+fn log_queries_logs_every_statement_of_a_script() {
+    let dir = test_dir("log-script");
+    std::fs::write(dir.join("config/config.toml"), "[main]\nlog_queries = true\n").unwrap();
+    let file = dir.join("s.sql");
+    std::fs::write(&file, "create table logged (id integer);\ninsert into logged values (1);\ninsert into logged values (2);\n").unwrap();
+    let o = quarry_in(&dir, &[dir.join("a.db").to_str().unwrap(), "-f", file.to_str().unwrap()], "");
+    assert!(o.status.success(), "{}", stderr(&o));
+    let log = std::fs::read_to_string(dir.join("data/quarry.log")).unwrap();
+    for stmt in ["create table logged", "insert into logged values (1)", "insert into logged values (2)"] {
+        assert!(log.contains(stmt), "{stmt} missing from the query log:\n{log}");
+    }
+    assert_eq!(log.lines().count(), 3, "one line per statement: {log}");
+}
+
+#[test]
+fn spooled_stdin_leaves_nothing_in_the_temp_dir() {
+    let dir = test_dir("spool");
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    for (script, ok) in [("create table s (id integer);\n", true), ("select * from missing;\n", false)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_quarry"))
+            .args([dir.join("a.db").to_str().unwrap()])
+            .env("QUARRY_CONFIG_DIR", dir.join("config"))
+            .env("QUARRY_DATA_DIR", dir.join("data"))
+            .env("TMPDIR", &tmp)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        let o = child.wait_with_output().unwrap();
+        assert_eq!(o.status.success(), ok, "{}", stderr(&o));
+        let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(left.is_empty(), "the spooled copy of stdin must be removed (ok={ok}): {left:?}");
+    }
 }
 
 #[test]
@@ -651,6 +718,12 @@ fn dump_refuses_an_existing_file_unless_told_to_overwrite() {
     let script = format!("\\dump -o {}\n", file.display());
     assert!(quarry(&[&db], Some(&script)).status.success());
     assert!(std::fs::read_to_string(&file).unwrap().contains("CREATE TABLE"));
+
+    std::fs::write(&file, "keep me").unwrap();
+    let o = quarry(&[&db, "--dump", file.to_str().unwrap(), "--overwrite"], None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("CREATE TABLE"), "--overwrite replaces the file");
+    assert!(!quarry(&[&db, "--overwrite"], None).status.success(), "--overwrite needs --dump");
 }
 
 #[test]

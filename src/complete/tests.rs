@@ -517,6 +517,20 @@ fn file_paths_complete_with_trailing_slash_for_dirs() {
 }
 
 #[test]
+fn copy_completes_files_only_after_from_or_to() {
+    let dir = std::env::temp_dir().join(format!("quarry-copy-complete-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rows.csv"), "").unwrap();
+    let base = format!("{}/", dir.display());
+    for dir_word in ["from", "TO"] {
+        let c = pg(&format!("\\copy users {dir_word} {base}r‸"));
+        assert_eq!(texts(&c), vec![format!("{base}rows.csv")], "after {dir_word}");
+    }
+    assert!(pg("\\copy us‸").items.iter().all(|s| s.kind != SuggestionKind::File), "the table is not a file");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn plain_mode_skips_context_analysis() {
     let opts = CompleteOptions { smart: false, ..CompleteOptions::default() };
     let c = run(&completer_with(Backend::Postgres, opts), "SELECT * FROM users WHERE tot‸");
