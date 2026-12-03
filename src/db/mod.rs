@@ -484,12 +484,13 @@ impl Connection {
     /// Runs statements that return no rows and don't start or end a transaction without waiting for
     /// each one's reply, stopping at the first that fails. Postgres pipelines them when a transaction
     /// is open (a failure there makes the rest fail) and runs them one by one otherwise; MySQL sends
-    /// one multi-statement query, which the server stops at the first error.
+    /// one multi-statement query, which the server stops at the first error; SQLite runs them in one
+    /// hop to its thread.
     pub async fn execute_batch(&mut self, statements: &[&[u8]]) -> Batch {
         match self {
             Connection::Postgres(c) => c.execute_batch(statements).await,
             Connection::MySql(c) => c.execute_batch(statements).await,
-            Connection::Sqlite(_) => Batch { error: Some(DbError::other("SQLite runs statements one by one")), ..Batch::default() },
+            Connection::Sqlite(c) => c.execute_batch(statements).await,
         }
     }
 

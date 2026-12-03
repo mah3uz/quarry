@@ -623,3 +623,37 @@ async fn pg_cancelled_statement_ends_the_import_with_a_resume_line() {
     assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "1");
     db.drop(c).await;
 }
+
+#[tokio::test]
+async fn sqlite_select_results_reach_the_sink_in_order() {
+    let (_, mut c) = sqlite("results.db").await;
+    check_results_in_order(&mut c, "results-lite.sql").await;
+}
+
+#[tokio::test]
+async fn sqlite_batched_inserts_count_exactly_and_a_mid_batch_failure_rolls_back() {
+    let (_, mut c) = sqlite("batch.db").await;
+    let mut ok = String::from("CREATE TABLE t (id INTEGER PRIMARY KEY);\n");
+    for i in 0..500 {
+        ok += &format!("INSERT INTO t VALUES ({i});\n");
+    }
+    let run = import(&mut c, &write("batch-ok.sql", &ok), ImportOptions::default()).await;
+    assert_eq!(run.outcome.progress.rows, 500);
+    done(&run.outcome);
+    assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "500");
+
+    let mut bad = String::new();
+    for i in 1000..1300 {
+        bad += &format!("INSERT INTO t VALUES ({i});\n");
+    }
+    bad += "INSERT INTO t VALUES (7);\n";
+    for i in 1300..1400 {
+        bad += &format!("INSERT INTO t VALUES ({i});\n");
+    }
+    let run = import(&mut c, &write("batch-bad.sql", &bad), ImportOptions::default()).await;
+    let f = failed(&run.outcome);
+    assert_eq!(f.statement_line, Some(301));
+    assert_eq!(f.statement.as_deref(), Some("INSERT INTO t VALUES (7)"));
+    assert_eq!(f.state, "Rolled back — nothing changed.");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "500");
+}

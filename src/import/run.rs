@@ -505,6 +505,7 @@ impl Importer {
                 &["INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "COMMENT", "GRANT", "REVOKE", "TRUNCATE", "SET"]
             }
             Backend::MySql => &["INSERT", "REPLACE", "UPDATE", "DELETE"],
+            Backend::Sqlite if conn.in_transaction() && raw.is_none() => &["INSERT", "REPLACE", "UPDATE", "DELETE"],
             _ => return false,
         };
         self.opts.on_error == OnError::Stop
