@@ -153,13 +153,11 @@ fn parity_with_split_on_pg_fixtures() {
 }
 
 #[test]
-#[ignore = "split::split finds routines only in a script's first statement (first_word scans the whole source)"]
 fn parity_with_split_on_sqlite_fixture() {
     assert_fixture_parity("sqlite.sql", Sqlite);
 }
 
 #[test]
-#[ignore = "the lexer reads =` as an operator, so CREATE DEFINER=`root`@… never closes its quotes"]
 fn parity_with_split_on_mysql_fixture() {
     assert_fixture_parity("mysql84.sql", MySql);
     let src = fixture("mysql84.sql");
