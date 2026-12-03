@@ -2,7 +2,7 @@ class Quarry < Formula
   desc "Fast SQL client and TUI for PostgreSQL, MySQL / MariaDB and SQLite"
   homepage "https://quarry.asmechanics.com"
   url "https://github.com/mah3uz/quarry/archive/refs/tags/v0.3.0.tar.gz"
-  sha256 "8807b4193053bad2104d54212715ef37b95abcf85e8a15b29ad005a62e602550"
+  sha256 "5eb46d370e9235ffa8249fc1575ac8d89fb86bbdde359548f2cf3964ff343423"
   license "MIT"
   head "https://github.com/mah3uz/quarry.git", branch: "main"
 
