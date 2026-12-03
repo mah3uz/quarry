@@ -1,4 +1,4 @@
-use std::io::{IsTerminal, Read};
+use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -83,6 +83,10 @@ fn real_main(args: Args, rt: &tokio::runtime::Runtime) -> Result<ExitCode> {
     quarry::icons::set(args.icons.unwrap_or(config.main.icons));
 
     let batch = !args.execute.is_empty() || args.file.is_some() || !std::io::stdin().is_terminal();
+    let script = args.file.is_some() || (batch && args.execute.is_empty());
+    if args.has_import_flags() && !script {
+        bail!("--dry-run, --from-line and the transaction flags apply to a script: -f FILE or one piped on stdin");
+    }
     let depth = if args.no_color || (batch && !std::io::stdout().is_terminal()) {
         ColorDepth::None
     } else {
@@ -239,25 +243,10 @@ fn run_batch(session: &mut Session, args: &Args) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let script = match (&args.file, args.execute.is_empty()) {
-        (Some(path), _) => match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) => {
-                eprintln!("quarry: {}: {e}", path.display());
-                return ExitCode::FAILURE;
-            }
-        },
-        (None, true) => {
-            let mut text = String::new();
-            if let Err(e) = std::io::stdin().read_to_string(&mut text) {
-                eprintln!("quarry: reading stdin: {e}");
-                return ExitCode::FAILURE;
-            }
-            text
-        }
-        (None, false) => return status(ok),
-    };
-    let (script_ok, _) = session.run_script(&script);
+    if args.file.is_none() && !args.execute.is_empty() {
+        return status(ok);
+    }
+    let (script_ok, _) = session.import_script(args.file.as_deref(), args.import_options());
     status(ok && script_ok)
 }
 

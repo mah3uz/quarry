@@ -23,6 +23,7 @@ const HEAD: usize = 1024;
 const EXCERPT: usize = 300;
 const KEEP: usize = 5;
 const SAVEPOINT: &str = "quarry_import";
+const READ_ONLY: &str = "Read-only mode: statement refused (use \\readonly off to allow writes)";
 const DESTRUCTIVE: &[&str] = &["drop", "truncate", "shutdown", "unconditional_update", "unconditional_delete"];
 const OBJECTS: &[(&str, &str, &str)] = &[
     ("TABLE", "table", "tables"),
@@ -125,6 +126,9 @@ enum Plan {
     Wrap(u64),
 }
 
+/// Takes the result events of statements that return rows; see [`Importer::show_results`].
+pub type Results = Box<dyn FnMut(ExecEvent) + Send>;
+
 /// Runs a script on a connection in slices, so the caller can draw progress and take Ctrl-C.
 pub struct Importer {
     reader: ScriptReader<Box<dyn BufRead + Send>>,
@@ -159,6 +163,7 @@ pub struct Importer {
     warnings: u64,
     notices: Vec<Notice>,
     failures: Vec<Failure>,
+    results: Option<Results>,
 }
 
 impl Importer {
@@ -198,6 +203,7 @@ impl Importer {
             warnings: 0,
             notices: Vec::new(),
             failures: Vec::new(),
+            results: None,
         }
     }
 
@@ -210,6 +216,12 @@ impl Importer {
     /// Statements skipped under `OnError::Continue` (the first few).
     pub fn failures(&self) -> &[Failure] {
         &self.failures
+    }
+
+    /// Hands the events of statements that return rows (a script's SELECTs) to `sink`, from their
+    /// columns on, instead of dropping them.
+    pub fn show_results(&mut self, sink: Results) {
+        self.results = Some(sink);
     }
 
     /// Server notices (the first few); they aren't printed while importing.
@@ -278,6 +290,16 @@ impl Importer {
             return o.clone();
         }
         let o = self.cancelled(conn, None).await;
+        self.finished = Some(o.clone());
+        o
+    }
+
+    /// Ends the import where it is (`\q` in the script), committing what ran as at the end of the input.
+    pub async fn end_here(&mut self, conn: &mut Connection) -> Outcome {
+        if let Some(o) = &self.finished {
+            return o.clone();
+        }
+        let o = self.end(conn).await;
         self.finished = Some(o.clone());
         o
     }
@@ -378,6 +400,9 @@ impl Importer {
             bump(&mut self.kinds, shape.verb.as_deref());
             return None;
         }
+        if self.opts.read_only && !classify::is_read_only(&text, self.backend) {
+            return self.failed(conn, line, &text, DbError::query(READ_ONLY), false).await;
+        }
         if let Some(why) = self.cannot_wrap(&shape) {
             return self.failed(conn, line, &text, DbError::query(why), false).await;
         }
@@ -406,7 +431,7 @@ impl Importer {
         let res = match &shape.copy {
             Some(_) => self.copy(conn, &text).await,
             None => {
-                let (res, d) = exec(conn, &text, raw.as_deref()).await;
+                let (res, d) = exec(conn, &text, raw.as_deref(), self.results.as_mut()).await;
                 self.absorb(d);
                 res.map_err(Fail::Db)
             }
@@ -863,8 +888,14 @@ struct Drained {
     notices: Vec<Notice>,
 }
 
-/// Runs one statement, counting rows affected and keeping the first notices; results are dropped.
-async fn exec(conn: &mut Connection, sql: &str, raw: Option<&[u8]>) -> (DbResult<u64>, Drained) {
+/// Runs one statement, counting rows affected and keeping the first notices; the events of a
+/// statement that returns rows go to `results`, or are dropped.
+async fn exec(
+    conn: &mut Connection,
+    sql: &str,
+    raw: Option<&[u8]>,
+    mut results: Option<&mut Results>,
+) -> (DbResult<u64>, Drained) {
     let (tx, mut rx) = mpsc::channel(16);
     let run = async move {
         let tx = tx;
@@ -877,20 +908,19 @@ async fn exec(conn: &mut Connection, sql: &str, raw: Option<&[u8]>) -> (DbResult
         let mut d = Drained::default();
         let mut returned_rows = false;
         while let Some(ev) = rx.recv().await {
-            match ev {
-                ExecEvent::Columns(_) => returned_rows = true,
-                ExecEvent::Rows(_) => {}
-                ExecEvent::Done(s) => {
-                    d.warnings += u64::from(s.warnings);
-                    if !returned_rows {
-                        d.rows += s.rows_affected.unwrap_or(0);
-                    }
+            if let ExecEvent::Columns(_) = ev {
+                returned_rows = true;
+            }
+            if let ExecEvent::Done(s) = &ev {
+                d.warnings += u64::from(s.warnings);
+                if !returned_rows {
+                    d.rows += s.rows_affected.unwrap_or(0);
                 }
-                ExecEvent::Notice(n) => {
-                    if d.notices.len() < KEEP {
-                        d.notices.push(n);
-                    }
-                }
+            }
+            match (ev, results.as_mut()) {
+                (ev, Some(sink)) if returned_rows => sink(ev),
+                (ExecEvent::Notice(n), _) if d.notices.len() < KEEP => d.notices.push(n),
+                _ => {}
             }
         }
         d
@@ -901,7 +931,7 @@ async fn exec(conn: &mut Connection, sql: &str, raw: Option<&[u8]>) -> (DbResult
 }
 
 async fn control(conn: &mut Connection, sql: &str) -> DbResult<()> {
-    exec(conn, sql, None).await.0.map(|_| ())
+    exec(conn, sql, None, None).await.0.map(|_| ())
 }
 
 /// tokio-postgres loses its place in the protocol when COPY fails at Execute (and `copy_in` then

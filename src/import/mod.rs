@@ -68,10 +68,12 @@ pub struct ImportOptions {
     pub dry_run: bool,
     /// Resume: skip statements before this 1-based input line.
     pub from_line: Option<u64>,
+    /// Fail every statement that writes, as the session's read-only mode does.
+    pub read_only: bool,
 }
 
 impl Default for ImportOptions {
     fn default() -> Self {
-        ImportOptions { tx: TxMode::Auto, on_error: OnError::Stop, dry_run: false, from_line: None }
+        ImportOptions { tx: TxMode::Auto, on_error: OnError::Stop, dry_run: false, from_line: None, read_only: false }
     }
 }
