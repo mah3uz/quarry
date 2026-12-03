@@ -4,7 +4,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget, Wrap};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{App, Command, Focus, Level, Overlay};
 use super::dialogs::ModalLayout;
@@ -476,8 +476,15 @@ fn draw_messages(buf: &mut Buffer, area: Rect, q: &mut QueryTab, theme: &Theme) 
             MessageKind::Notice => (icons::get().notice, theme.warning),
             MessageKind::Error => (icons::get().error, theme.error),
         };
-        for (i, l) in m.text.lines().enumerate() {
-            let prefix = if i == 0 { format!("{} {icon} ", m.at.format("%H:%M:%S")) } else { " ".repeat(11) };
+        let prefix = |i: usize| if i == 0 { format!("{} {icon} ", m.at.format("%H:%M:%S")) } else { " ".repeat(11) };
+        for (i, l) in m.styled.iter().enumerate() {
+            let mut spans = vec![Span::styled(prefix(i), Style::default().fg(if i == 0 { color } else { theme.muted }))];
+            let lead = l.iter().map(|(_, t)| t.as_str()).collect::<String>().chars().take_while(|c| *c == ' ').count();
+            spans.extend(paint(l, theme));
+            lines.extend(wrap(spans, area.width.saturating_sub(2) as usize, 11 + lead + 4));
+        }
+        for (i, l) in m.text.lines().enumerate().filter(|_| m.styled.is_empty()) {
+            let prefix = prefix(i);
             lines.push(Line::from(vec![
                 Span::styled(prefix, Style::default().fg(if i == 0 { color } else { theme.muted })),
                 Span::styled(l.to_string(), Style::default().fg(if matches!(m.kind, MessageKind::Error) { theme.error } else { theme.fg })),
@@ -490,6 +497,37 @@ fn draw_messages(buf: &mut Buffer, area: Rect, q: &mut QueryTab, theme: &Theme) 
         q.messages_scroll = max_scroll;
     }
     Paragraph::new(lines).scroll((q.messages_scroll as u16, 0)).render(Rect { x: area.x + 1, width: area.width.saturating_sub(1), ..area }, buf);
+}
+
+/// Breaks a line into rows of `width` columns at spaces, or inside a word longer than a row;
+/// rows after the first start with `indent` spaces.
+fn wrap(spans: Vec<Span<'static>>, width: usize, indent: usize) -> Vec<Line<'static>> {
+    fn next_row(rows: &mut Vec<Vec<Span<'static>>>, piece: &mut String, style: Style, indent: usize) {
+        rows.last_mut().expect("a row").push(Span::styled(std::mem::take(piece), style));
+        rows.push(vec![Span::raw(" ".repeat(indent))]);
+    }
+    let mut rows = vec![Vec::new()];
+    let mut used = 0;
+    for span in spans {
+        let mut piece = String::new();
+        for word in span.content.split_inclusive(' ') {
+            if used > indent && used + word.trim_end().width() > width {
+                next_row(&mut rows, &mut piece, span.style, indent);
+                used = indent;
+            }
+            for c in word.chars() {
+                let w = c.width().unwrap_or(0);
+                if used > indent && used + w > width && c != ' ' {
+                    next_row(&mut rows, &mut piece, span.style, indent);
+                    used = indent;
+                }
+                piece.push(c);
+                used += w;
+            }
+        }
+        rows.last_mut().expect("a row").push(Span::styled(piece, span.style));
+    }
+    rows.into_iter().map(Line::from).collect()
 }
 
 fn draw_table_toolbar(buf: &mut Buffer, area: Rect, t: &TableTab, theme: &Theme, spinner: &str, backend: Option<Backend>, (pending_keys, filter_key): (&str, &str)) {

@@ -6,6 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget, Wrap};
 use unicode_width::UnicodeWidthStr;
 
+use super::tabs::{Tone, paint};
 use super::widgets::input::{Input, InputEvent};
 use crate::config::SavedConnection;
 use crate::conn::{ConnSpec, SslMode};
@@ -160,6 +161,8 @@ pub struct TextView {
     pub scroll: usize,
     pub hscroll: usize,
     pub footer: String,
+    /// `text` in coloured pieces, drawn instead of it when not empty.
+    pub styled: Vec<Vec<(Tone, String)>>,
 }
 
 impl TextView {
@@ -188,7 +191,12 @@ impl TextView {
         let area = centered(screen, width, height);
         let inner = frame(area, buf, theme, &self.title, theme.border_focus);
         let body = Rect { height: inner.height.saturating_sub(1), ..inner };
-        for (i, line) in self.text.lines().skip(self.scroll).take(body.height as usize).enumerate() {
+        if !self.styled.is_empty() {
+            let lines: Vec<Line> = self.styled.iter().map(|l| Line::from(paint(l, theme))).collect();
+            let area = Rect { x: body.x + 1, width: body.width.saturating_sub(2), ..body };
+            Paragraph::new(lines).scroll((self.scroll as u16, self.hscroll as u16)).render(area, buf);
+        }
+        for (i, line) in self.text.lines().skip(self.scroll).take(body.height as usize).enumerate().filter(|_| self.styled.is_empty()) {
             let shown: String = line.chars().skip(self.hscroll).collect();
             let spans = json_spans(&shown, theme);
             Line::from(spans).render(Rect { x: body.x + 1, y: body.y + i as u16, width: body.width.saturating_sub(2), height: 1 }, buf);
