@@ -258,10 +258,11 @@ impl Importer {
                     if skipped || self.opts.dry_run || ignored_meta(&text, self.backend) {
                         continue;
                     }
-                    if (self.ours || self.autocommit.is_some()) && changes_connection(&text, self.backend) {
-                        if let Some(o) = self.leave_transaction(conn, &text, line).await {
-                            return self.finish(o);
-                        }
+                    if (self.ours || self.autocommit.is_some())
+                        && changes_connection(&text, self.backend)
+                        && let Some(o) = self.leave_transaction(conn, &text, line).await
+                    {
+                        return self.finish(o);
                     }
                     return Step::Meta { text, line };
                 }
