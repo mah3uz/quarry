@@ -257,6 +257,8 @@ pub const PANE_ACTIONS: &[PaneAction] = &[
     pane("explorer_insert_name", Scope::Explorer, "Insert the name into the editor", &["i"]),
     pane("explorer_script", Scope::Explorer, "Write a statement for the table, with s i u d c x n next", &["g"]),
     pane("explorer_filter", Scope::Explorer, "Filter the tree", &["/"]),
+    pane("explorer_export", Scope::Explorer, "Export the table to a file", &["e"]),
+    pane("explorer_dump", Scope::Explorer, "Dump the database (or the selected table) to an SQL file", &["D"]),
     pane("explorer_reload", Scope::Explorer, "Reload the schema", &["r", "f5"]),
     pane("explorer_new_connection", Scope::Explorer, "New connection", &["n"]),
     pane("explorer_disconnect", Scope::Explorer, "Disconnect", &["ctrl+x"]),
@@ -314,6 +316,8 @@ actions! {
     GoToTable, "go_to_table", "Global", "Go to table", ["ctrl+g"];
     Themes, "themes", "Global", "Switch theme (live preview)", ["ctrl+y"];
     History, "history", "Global", "Query history", ["ctrl+r"];
+    Dump, "dump", "Global", "Dump the database to an SQL file", ["alt+d"];
+    CancelJob, "cancel_job", "Global", "Cancel the running export or dump", ["alt+k"];
     Quit, "quit", "Global", "Quit", ["ctrl+q"];
     RunStatement, "run_statement", "Query", "Run the statement under the cursor, or the selection", ["ctrl+enter", "alt+enter", "ctrl+e"];
     RunAll, "run_all", "Query", "Run everything in the editor", ["f5", "ctrl+shift+enter"];
@@ -322,7 +326,7 @@ actions! {
     ExplainAnalyze, "explain_analyze", "Query", "Explain analyze", ["shift+f7"];
     FormatSql, "format_sql", "Query", "Format SQL", ["alt+f"];
     SaveFavorite, "save_favorite", "Query", "Save the query as a favorite", ["ctrl+s"];
-    Export, "export", "Query", "Export results to a file", ["ctrl+x"];
+    Export, "export", "Query", "Export the table or the query's rows to a file", ["ctrl+x"];
     EditorSmaller, "editor_smaller", "Query", "Make the editor smaller", ["ctrl+up"];
     EditorLarger, "editor_larger", "Query", "Make the editor larger", ["ctrl+down"];
 }

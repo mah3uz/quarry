@@ -341,6 +341,13 @@ pub const FIXED_KEYS: &[(&str, &[(&str, &str)])] = &[
     ("Definition and DDL", &[
         ("j k · PgUp PgDn · g G", "Scroll"),
     ]),
+    ("Export and dump dialogs", &[
+        ("Tab / Shift+Tab · ↑ ↓", "Next / previous field (Tab in the file name completes a path)"),
+        ("← → · Space", "Change the choice; Space checks a table"),
+        ("a", "Check all tables, or none"),
+        ("Enter", "Start (a second Enter replaces an existing file)"),
+        ("Esc", "Close"),
+    ]),
     ("Mouse", &[
         ("Click", "Focus a pane, pick a tab, a row, a button or a list item"),
         ("Middle click on a tab", "Close it"),

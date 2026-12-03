@@ -92,6 +92,9 @@ pub enum Action {
     Disconnect(ConnId),
     /// A query tab for the database or schema around the selection (`None`: the connection's own).
     NewConsole { conn: ConnId, scope: Option<Scope>, database: Option<String> },
+    Export { conn: ConnId, schema: String, name: String },
+    /// Like `NewConsole`, plus the table under the cursor, which starts out checked.
+    Dump { conn: ConnId, scope: Option<Scope>, database: Option<String>, table: Option<(String, String)> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,6 +306,12 @@ impl Sidebar {
         Some(Action::NewConsole { conn: root.conn, scope, database })
     }
 
+    pub fn dump_target(&self) -> Option<Action> {
+        let Some(Action::NewConsole { conn, scope, database }) = self.console_target() else { return None };
+        let table = self.relation_target().map(|(_, schema, name)| (schema, name));
+        Some(Action::Dump { conn, scope, database, table })
+    }
+
     pub fn select_connection(&mut self, conn: ConnId) {
         if let Some(i) = self.rows.iter().position(|r| r.path.len() == 1 && self.roots.get(r.path[0]).is_some_and(|n| n.conn == conn)) {
             self.selected = i;
@@ -507,6 +516,11 @@ impl Sidebar {
             KeyCode::Char('r') | KeyCode::F(5) => return self.selected_conn().map(Action::Refresh),
             KeyCode::Char('n') => return Some(Action::NewConnection),
             KeyCode::Char('c') => return self.console_target(),
+            KeyCode::Char('e') => {
+                let (conn, schema, name) = self.relation_target()?;
+                return Some(Action::Export { conn, schema, name });
+            }
+            KeyCode::Char('D') => return self.dump_target(),
             KeyCode::Char('x') if ctrl => return self.selected_conn().map(Action::Disconnect),
             KeyCode::Esc if !self.filter_text.is_empty() => {
                 self.filter_text.clear();

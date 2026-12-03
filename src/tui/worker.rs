@@ -85,6 +85,7 @@ pub enum AppEvent {
     Connected { conn: ConnId, name: String, spec: Box<ConnSpec>, save_as: Option<String>, result: Result<Box<Connected>, ConnectError> },
     MetaReady { conn: ConnId, connection: Box<Connection> },
     Llm { tab: u64, result: Result<crate::llm::Answer, String> },
+    Job { id: u64, event: super::jobs::JobEvent },
 }
 
 pub type AppSender = std::sync::mpsc::Sender<crate::tui::Event>;

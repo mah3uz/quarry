@@ -9,11 +9,13 @@ use ratatui::text::{Line, Span};
 use tokio::runtime::Handle;
 
 use super::dialogs::{Confirm, ConnectEvent, ConnectForm, DialogResult, HelpRow, HelpView, Prompt, TextView};
+use super::jobs::{Job, JobEvent, JobSpec, Work};
 use super::keymap::{Action, Keymap, PANE_ACTIONS, Scope as KeyScope};
 use super::palette::{Item, Palette, PaletteEvent};
 use super::sidebar::{self, Script, Sidebar};
 use super::state::{self, SavedKind, SavedTabs};
 use super::tabs::*;
+use super::transfer::{DumpTable, Filtered, Origin, Submit, TransferForm};
 use super::widgets::editor::{EditorEvent, VimMode};
 use super::widgets::grid::{CopyKind, GridEvent, GridState};
 use super::widgets::input::{Input, InputEvent};
@@ -23,7 +25,7 @@ use crate::cli::Opened;
 use crate::complete::{CompleteOptions, Completer, Extras, KeywordCasing, Suggestion};
 use crate::config::{Config, SavedConnection};
 use crate::conn::ConnSpec;
-use crate::db::{Backend, Catalog, Connection, DbError, ExecEvent, ServerInfo, Value, qualified, quote_ident};
+use crate::db::{Backend, Catalog, Connection, DbError, ExecEvent, RelKind, ServerInfo, Value, qualified, quote_ident};
 use crate::output::{self, OutputOptions, TableFormat};
 use crate::special;
 use crate::sql::{classify, split};
@@ -124,6 +126,8 @@ pub enum Command {
     GoToTable,
     Refresh,
     Export,
+    Dump,
+    CancelJob,
     Copy(TableFormat),
     SaveFavorite,
     Favorites,
@@ -149,7 +153,6 @@ pub enum PromptPurpose {
     SaveFavorite,
     EditCell { tab: u64, row: usize, col: usize },
     Filter { tab: u64 },
-    ExportPath,
     SaveFile,
     OpenFile,
     Password { conn: ConnId },
@@ -166,6 +169,7 @@ pub enum Overlay {
     Prompt(Prompt<PromptPurpose>),
     Text(TextView),
     Connect(ConnectForm),
+    Transfer(TransferForm),
 }
 
 pub struct CompletionPopup {
@@ -216,6 +220,9 @@ pub struct App {
     pub spinner: usize,
     pub favorites: special::favorites::Favorites,
     pub keymap: Keymap,
+    /// The export or dump running in the background; one at a time.
+    pub job: Option<Job>,
+    next_job: u64,
     quit: bool,
     dragging: Option<Drag>,
     next_id: u64,
@@ -239,6 +246,8 @@ impl App {
         warnings.extend(key_warnings);
         let mut app = App {
             keymap,
+            job: None,
+            next_job: 0,
             rt,
             theme: theme.adapted(depth),
             depth,
@@ -300,6 +309,7 @@ impl App {
     pub fn is_animating(&self) -> bool {
         self.tabs.iter().any(|t| t.is_busy())
             || !self.toasts.is_empty()
+            || self.job.is_some()
             || self.conns.iter().flatten().any(|c| c.loading_catalog)
             || !self.pending_connects.is_empty()
             || self.tabs.iter().any(|t| matches!(&t.kind, TabKind::Activity(a) if !a.paused))
@@ -907,6 +917,7 @@ impl App {
                 p.input.handle_paste(text);
             }
             Some(Overlay::Connect(form)) => form.handle_paste(text),
+            Some(Overlay::Transfer(form)) => form.handle_paste(text),
             Some(Overlay::Confirm(_) | Overlay::Text(_)) => {}
             None => match self.focus {
                 Focus::Sidebar => self.sidebar.handle_paste(text),
@@ -943,6 +954,7 @@ impl App {
             }
             AppEvent::Db { conn, tag, reply } => self.on_reply(conn, tag, reply),
             AppEvent::Llm { tab, result } => self.on_llm(tab, result),
+            AppEvent::Job { id, event } => self.on_job(id, event),
         }
     }
 
@@ -1552,14 +1564,10 @@ impl App {
         t.loading = true;
         let name = qualified(Some(&t.schema), &t.name, backend);
         let where_ = if t.filter.trim().is_empty() { String::new() } else { format!(" WHERE {}", t.filter.trim()) };
-        let order = t
-            .order
-            .and_then(|(c, asc)| {
-                let col = t.grid.columns().get(c).map(|c| c.name.clone())
-                    .or_else(|| t.details.as_ref().and_then(|d| d.columns.get(c)).map(|c| c.name.clone()))?;
-                Some(format!(" ORDER BY {} {}", quote_ident(&col, backend), if asc { "ASC" } else { "DESC" }))
-            })
-            .unwrap_or_default();
+        let order = match order_clause(t, backend) {
+            o if o.is_empty() => o,
+            o => format!(" {o}"),
+        };
         let sql = format!("SELECT * FROM {name}{where_}{order} LIMIT {} OFFSET {}", t.page_size, t.loaded);
         let generation = t.generation;
         let count_sql = format!("SELECT COUNT(*) FROM {name}{where_}");
@@ -1630,6 +1638,8 @@ impl App {
             Some(Action::GoToTable) => Command::GoToTable,
             Some(Action::Themes) => Command::Themes,
             Some(Action::History) => Command::History,
+            Some(Action::Dump) => Command::Dump,
+            Some(Action::CancelJob) if self.job.is_some() => Command::CancelJob,
             Some(Action::Quit) => Command::Quit,
             Some(Action::NextPane) => {
                 self.cycle_focus(true);
@@ -2460,6 +2470,14 @@ impl App {
                 let ev = form.handle_key(key);
                 self.on_connect_event(ev);
             }
+            Overlay::Transfer(form) => match form.handle_key(key) {
+                DialogResult::Emit((origin, submit)) => {
+                    self.overlay = None;
+                    self.start_transfer(origin, submit);
+                }
+                DialogResult::Close => self.overlay = None,
+                DialogResult::None => {}
+            },
         }
     }
 
@@ -2548,7 +2566,6 @@ impl App {
                     self.toast(Level::Info, "No match");
                 }
             }
-            PromptPurpose::ExportPath => self.export_to(value.trim()),
             PromptPurpose::Llm { tab } => {
                 if !value.trim().is_empty() {
                     self.start_llm(tab, value.trim().to_string());
@@ -2589,35 +2606,186 @@ impl App {
         }
     }
 
-    fn export_to(&mut self, path: &str) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
-        let backend = tab.conn.and_then(|c| self.conn(c)).map(|c| c.backend()).unwrap_or(Backend::Postgres);
-        let (grid, table) = match &tab.kind {
-            TabKind::Query(q) => (&q.grid, "query_result".to_string()),
-            TabKind::Table(t) => (&t.grid, qualified(Some(&t.schema), &t.name, backend)),
-            TabKind::Activity(a) => (&a.grid, "sessions".into()),
-            _ => {
-                self.toast(Level::Info, "Nothing to export here");
-                return;
+    // ---------------------------------------------------------------- exports and dumps
+
+    /// True (and says so) when a transfer is already running; one runs at a time.
+    fn job_running(&mut self) -> bool {
+        let Some(job) = &self.job else { return false };
+        let what = match job.progress.kind {
+            crate::progress::TransferKind::Dump => "A dump",
+            _ => "An export",
+        };
+        let key = self.keymap.short(Action::CancelJob);
+        self.toast(Level::Info, format!("{what} is running · {key} cancels it"));
+        true
+    }
+
+    fn rel_estimate(&self, conn: ConnId, schema: &str, name: &str) -> Option<u64> {
+        let rel = self.conn(conn)?.catalog.as_ref()?.find_relation(Some(schema), name)?;
+        rel.row_estimate.and_then(|n| u64::try_from(n).ok())
+    }
+
+    /// Export from where you are: the explorer's table, a table tab with its filter, or a query
+    /// tab's result, which runs again into the file.
+    fn open_export(&mut self) {
+        if self.focus == Focus::Sidebar {
+            match self.sidebar.selected_node().map(|n| (n.conn, n.kind.clone())) {
+                Some((conn, sidebar::NodeKind::Relation { schema, name, .. })) => return self.open_table_export(conn, schema, name, None),
+                _ => return self.toast(Level::Info, "Select a table to export"),
             }
+        }
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(conn) = tab.conn else { return };
+        let backend = self.conn(conn).map(|c| c.backend()).unwrap_or(Backend::Postgres);
+        match &tab.kind {
+            TabKind::Table(t) => {
+                let filter = (!t.filter.trim().is_empty()).then(|| Filtered {
+                    filter: t.filter.trim().to_string(),
+                    order: Some(order_clause(t, backend)).filter(|o| !o.is_empty()),
+                    count: t.total,
+                });
+                let (schema, name, total) = (t.schema.clone(), t.name.clone(), t.total);
+                self.open_table_export(conn, schema, name, Some((filter, total)));
+            }
+            TabKind::Query(q) => {
+                let Some(sql) = q.results.get(q.shown).map(|r| r.sql.clone()) else {
+                    return self.toast(Level::Info, "Run a query first: export runs it again into the file");
+                };
+                if !classify::is_read_only(&sql, backend) {
+                    return self.toast(Level::Warning, "Export runs the query again, and this one changes data");
+                }
+                let scope = q.scope.clone();
+                if self.job_running() {
+                    return;
+                }
+                let Some(c) = self.conn(conn) else { return };
+                let mut database = c.info.database.clone().filter(|_| backend != Backend::Sqlite);
+                let mut setup = None;
+                match scope {
+                    Some(Scope::Database(db)) => database = Some(db),
+                    Some(Scope::Schema(s)) => setup = Some(format!("SET search_path TO {}, public", quote_ident(&s, Backend::Postgres))),
+                    None => {}
+                }
+                let origin = Origin::Query { conn, sql, database, setup };
+                self.overlay = Some(Overlay::Transfer(TransferForm::export(origin, "Export query result".into(), "query")));
+            }
+            _ => self.toast(Level::Info, "Export works on a table or a query's result"),
+        }
+    }
+
+    /// `tab` is a table tab's filter and exact row count, when it comes from one.
+    fn open_table_export(&mut self, conn: ConnId, schema: String, name: String, tab: Option<(Option<Filtered>, Option<u64>)>) {
+        if self.job_running() {
+            return;
+        }
+        let (filter, total) = tab.unwrap_or((None, None));
+        let estimate = if filter.is_none() { total } else { None }.or_else(|| self.rel_estimate(conn, &schema, &name));
+        let title = format!("Export {schema}.{name}");
+        let file = file_stem(&name);
+        let origin = Origin::Table { conn, schema, name, estimate, filter };
+        self.overlay = Some(Overlay::Transfer(TransferForm::export(origin, title, &file)));
+    }
+
+    /// `database` is another PostgreSQL database; `scope` a MySQL database (or a PostgreSQL schema,
+    /// whose database is the connection's); `table` starts out checked.
+    fn open_dump(&mut self, conn: ConnId, scope: Option<Scope>, database: Option<String>, table: Option<(String, String)>) {
+        if self.job_running() {
+            return;
+        }
+        let Some(c) = self.conn(conn) else { return };
+        let backend = c.backend();
+        let database = match (backend, scope) {
+            (Backend::Sqlite, _) => None,
+            (Backend::MySql, Some(Scope::Database(db))) => Some(db),
+            _ => database.or_else(|| c.info.database.clone()).or_else(|| c.spec.database.clone()),
         };
-        let dest = crate::conn::url::expand_tilde(path);
-        let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("csv").to_ascii_lowercase();
-        let format = match ext.as_str() {
-            "json" => TableFormat::Json,
-            "jsonl" | "ndjson" => TableFormat::JsonLines,
-            "tsv" | "tab" => TableFormat::Tsv,
-            "md" | "markdown" => TableFormat::Markdown,
-            "html" | "htm" => TableFormat::Html,
-            "sql" => TableFormat::SqlInsert,
-            "txt" => TableFormat::Ascii,
-            _ => TableFormat::Csv,
+        let name = match (backend, &database, &c.spec.path) {
+            (Backend::Sqlite, _, Some(p)) => p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| c.name.clone()),
+            (_, Some(db), _) => db.clone(),
+            _ => return self.toast(Level::Info, "Pick a database in the explorer to dump"),
         };
-        let text = render_grid(grid, format, table, backend, &self.theme);
-        let rows = grid.row_count();
-        match crate::repl::session::write_private(&dest, &text) {
-            Ok(()) => self.toast(Level::Success, format!("Exported {rows} rows → {}", dest.display())),
-            Err(e) => self.toast(Level::Error, format!("{}: {e}", dest.display())),
+        let other_db = backend == Backend::Postgres && database != c.info.database;
+        let mut tables: Vec<DumpTable> = Vec::new();
+        if let Some(cat) = c.catalog.as_ref().filter(|_| !other_db) {
+            for r in cat.relations() {
+                let wanted = match backend {
+                    Backend::Postgres => !sidebar::is_system_schema(&r.schema, backend),
+                    Backend::MySql => Some(&r.schema) == database.as_ref(),
+                    Backend::Sqlite => r.schema == "main",
+                };
+                if !wanted || !matches!(r.kind, RelKind::Table | RelKind::PartitionedTable) {
+                    continue;
+                }
+                tables.push(DumpTable {
+                    name: if backend == Backend::Postgres { format!("{}.{}", r.schema, r.name) } else { r.name.clone() },
+                    estimate: r.row_estimate.and_then(|n| u64::try_from(n).ok()),
+                    checked: table.as_ref().is_some_and(|(s, n)| *s == r.schema && *n == r.name),
+                });
+            }
+        }
+        let origin = Origin::Database { conn, name: name.clone(), database };
+        self.overlay = Some(Overlay::Transfer(TransferForm::dump(origin, format!("Dump {name}"), &file_stem(&name), tables)));
+    }
+
+    fn start_transfer(&mut self, origin: Origin, submit: Submit) {
+        let conn = match &origin {
+            Origin::Table { conn, .. } | Origin::Query { conn, .. } | Origin::Database { conn, .. } => *conn,
+        };
+        let Some(c) = self.conn(conn) else { return };
+        let backend = c.backend();
+        let mut spec = c.spec.clone();
+        if backend == Backend::Sqlite && spec.path.as_deref().is_none_or(|p| p.as_os_str().is_empty() || p.as_os_str() == ":memory:") {
+            return self.toast(Level::Warning, "An in-memory database can't be read from a second connection");
+        }
+        let current = c.info.database.clone().filter(|_| backend != Backend::Sqlite);
+        let output = |format: TableFormat, table: String| OutputOptions {
+            format,
+            expanded: crate::output::Expanded::Off,
+            null_string: self.config.main.null_string.clone(),
+            max_field_width: None,
+            terminal_width: usize::MAX / 4,
+            color: ColorDepth::None,
+            theme: Arc::new(self.theme.clone()),
+            backend,
+            table_name: Some(table),
+            align_numbers: false,
+            row_lines: false,
+        };
+        let job = match (origin, submit) {
+            (Origin::Table { schema, name, estimate, filter, .. }, Submit::Export { path, format, header, use_filter }) => {
+                let full = qualified(Some(&schema), &name, backend);
+                let (tail, rows_estimate) = match filter.filter(|_| use_filter) {
+                    Some(f) => (format!(" WHERE {}{}", f.filter, f.order.map(|o| format!(" {o}")).unwrap_or_default()), f.count),
+                    None => (String::new(), estimate),
+                };
+                spec.database = current.or(spec.database);
+                let work = Work::Export { spec, setup: None, sql: format!("SELECT * FROM {full}{tail}"), opts: output(format, full), header };
+                JobSpec { work, path, source: format!("{schema}.{name}"), rows_estimate }
+            }
+            (Origin::Query { sql, database, setup, .. }, Submit::Export { path, format, header, .. }) => {
+                spec.database = database.or(spec.database);
+                let work = Work::Export { spec, setup, sql, opts: output(format, "query_result".into()), header };
+                JobSpec { work, path, source: "query result".into(), rows_estimate: None }
+            }
+            (Origin::Database { name, database, .. }, Submit::Dump { path, opts, rows_estimate }) => {
+                spec.database = database.or(spec.database);
+                JobSpec { work: Work::Dump { spec, opts }, path, source: name, rows_estimate }
+            }
+            _ => return,
+        };
+        self.next_job += 1;
+        self.job = Some(Job::start(&self.rt, self.tx.clone(), self.next_job, job));
+    }
+
+    fn on_job(&mut self, id: u64, event: JobEvent) {
+        let Some(job) = self.job.as_mut().filter(|j| j.id == id) else { return };
+        match event {
+            JobEvent::Progress(p) => job.update(p),
+            JobEvent::Done { outcome, size } => {
+                self.job = None;
+                let (level, text) = super::jobs::notice(&outcome, size);
+                self.toast(level, text);
+            }
         }
     }
 
@@ -2655,7 +2823,9 @@ impl App {
         add("Toggle transparent background", "", Command::ToggleTransparent);
         add("Connections…", &key(Action::Connections), Command::Connections);
         add("Refresh schema", "r in explorer", Command::Refresh);
-        add("Export results to file…", &key(Action::Export), Command::Export);
+        add("Export to a file…", &key(Action::Export), Command::Export);
+        add("Dump the database…", &key(Action::Dump), Command::Dump);
+        add("Cancel the export or dump", &key(Action::CancelJob), Command::CancelJob);
         add("Copy results as CSV", "", Command::Copy(TableFormat::Csv));
         add("Copy results as JSON", "", Command::Copy(TableFormat::Json));
         add("Copy results as Markdown", "", Command::Copy(TableFormat::Markdown));
@@ -2794,14 +2964,27 @@ impl App {
                     self.toast(Level::Info, "Refreshing schema…");
                 }
             }
-            Command::Export => {
-                self.overlay = Some(Overlay::Prompt(Prompt {
-                    title: "Export results".into(),
-                    hint: "Format follows the extension: .csv .tsv .json .jsonl .md .html .sql .txt".into(),
-                    input: Input::new("~/export.csv"),
-                    purpose: PromptPurpose::ExportPath,
-                }));
-            }
+            Command::Export => self.open_export(),
+            Command::Dump => match self.sidebar.dump_target() {
+                Some(sidebar::Action::Dump { conn, scope, database, table }) if self.focus == Focus::Sidebar => {
+                    self.open_dump(conn, scope, database, table)
+                }
+                _ => match self.active_conn_id() {
+                    Some(conn) => {
+                        let scope = match self.active_tab().map(|t| &t.kind) {
+                            Some(TabKind::Query(q)) => q.scope.clone(),
+                            _ => None,
+                        };
+                        self.open_dump(conn, scope, None, None)
+                    }
+                    None => self.toast(Level::Warning, "No connection"),
+                },
+            },
+            Command::CancelJob => match &mut self.job {
+                Some(job) if !job.cancelling => job.cancel(),
+                Some(_) => {}
+                None => self.toast(Level::Info, "No export or dump is running"),
+            },
             Command::Copy(format) => {
                 let Some(tab) = self.tabs.get(self.active) else { return };
                 let backend = tab.conn.and_then(|c| self.conn(c)).map(|c| c.backend()).unwrap_or(Backend::Postgres);
@@ -2899,7 +3082,8 @@ impl App {
                 let busy = self.tabs.iter().any(|t| t.is_busy());
                 let tx = self.conns.iter().flatten().any(|c| c.in_tx);
                 let dirty = self.tabs.iter().any(|t| matches!(&t.kind, TabKind::Table(tt) if tt.dirty()));
-                if busy || tx || dirty {
+                let job = self.job.is_some();
+                if busy || tx || dirty || job {
                     let mut lines = Vec::new();
                     if busy {
                         lines.push(Line::from("• a query is still running"));
@@ -2909,6 +3093,9 @@ impl App {
                     }
                     if dirty {
                         lines.push(Line::from("• a table view has unapplied changes"));
+                    }
+                    if job {
+                        lines.push(Line::from("• an export or dump is running (its file is not kept)"));
                     }
                     self.overlay = Some(Overlay::Confirm(Confirm {
                         title: "Quit quarry?".into(),
@@ -3030,6 +3217,8 @@ impl App {
             }
             Action::NewConnection => self.open_connection_manager(),
             Action::NewConsole { conn, scope, database } => self.open_console(conn, scope, database),
+            Action::Export { conn, schema, name } => self.open_table_export(conn, schema, name, None),
+            Action::Dump { conn, scope, database, table } => self.open_dump(conn, scope, database, table),
             Action::Disconnect(conn) => {
                 self.remember_tabs();
                 self.sidebar.remove_connection(conn);
@@ -3379,6 +3568,22 @@ fn original_where(t: &TableTab, row: usize, pk: &[usize], backend: Backend) -> S
 }
 
 /// Every row in the grid in `format`, for export and "Copy results as …".
+/// `ORDER BY "col" ASC` for a table tab's sort, or empty.
+fn order_clause(t: &TableTab, backend: Backend) -> String {
+    t.order
+        .and_then(|(c, asc)| {
+            let col = t.grid.columns().get(c).map(|c| c.name.clone())
+                .or_else(|| t.details.as_ref().and_then(|d| d.columns.get(c)).map(|c| c.name.clone()))?;
+            Some(format!("ORDER BY {} {}", quote_ident(&col, backend), if asc { "ASC" } else { "DESC" }))
+        })
+        .unwrap_or_default()
+}
+
+/// A file name for a table or database: what the shell would need quoting for becomes `_`.
+fn file_stem(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' }).collect()
+}
+
 fn render_grid(grid: &GridState, format: TableFormat, table: String, backend: Backend, theme: &Theme) -> String {
     let opts = OutputOptions {
         format,
