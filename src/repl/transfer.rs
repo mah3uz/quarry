@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,10 +7,12 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
+use tokio_postgres::types::Type;
 
 use super::progress::{ProgressView, render_outcome};
 use super::session::{Session, format_error, terminal_width};
-use crate::db::{Backend, DbError, ExecEvent};
+use crate::db::postgres::PgConn;
+use crate::db::{Backend, DbError, DbResult};
 use crate::dump::{DumpOptions, DumpSummary};
 use crate::output::file::FileOut;
 use crate::progress::{Failure, Outcome, OutcomeKind, Progress, Surface, TransferKind};
@@ -134,17 +137,19 @@ impl Session {
         if !self.precheck(a) {
             return;
         }
-        let (label, total, reader, consumed) = match &a.file {
+        let (label, total, mut input, consumed) = match &a.file {
             CopyFile::Path(p) => match crate::import::input::open(Path::new(p)) {
-                Ok(input) => (p.clone(), input.info.total_bytes, spawn_reader(input.reader), Some(input.consumed)),
+                Ok(input) => (p.clone(), input.info.total_bytes, Input::Chunks(spawn_reader(input.reader)), Some(input.consumed)),
                 Err(e) => return self.transfer_fail(&e.to_string()),
             },
-            _ => ("stdin".to_string(), None, spawn_stdin_reader(), None),
+            _ => {
+                let _rt = self.rt.enter();
+                ("stdin".to_string(), None, Input::stdin(), None)
+            }
         };
         let mut progress = Progress::new(TransferKind::Import, format!("{label} into {}", table_name(&a.target)), "");
         progress.total_bytes = total;
         let view = ProgressView::start(progress, self.palette.clone());
-        let mut rx = reader;
         let rt = self.rt.clone();
         let Some(pg) = self.conn.postgres_mut() else { return };
         let result = rt.block_on(async {
@@ -155,11 +160,11 @@ impl Session {
             let ctrl_c = tokio::signal::ctrl_c();
             tokio::pin!(ctrl_c);
             let mut sent = 0u64;
-            loop {
+            let stopped = loop {
                 tokio::select! {
-                    chunk = rx.recv() => match chunk {
-                        None => break,
-                        Some(Err(e)) => return Err(Fail::Io(e)),
+                    chunk = input.next() => match chunk {
+                        None => return sink.finish().await.map_err(Fail::Db),
+                        Some(Err(e)) => break Fail::Io(e),
                         Some(Ok(data)) => {
                             sent += data.len() as u64;
                             if let Err(e) = sink.send(Bytes::from(data)).await {
@@ -169,10 +174,10 @@ impl Session {
                             view.update(|p| p.bytes = read);
                         }
                     },
-                    _ = &mut ctrl_c => return Err(Fail::Cancelled),
+                    _ = &mut ctrl_c => break Fail::Cancelled,
                 }
-            }
-            sink.finish().await.map_err(Fail::Db)
+            };
+            Err(sink.abort().await.map_or_else(Fail::Db, |()| stopped))
         });
         let rows = *result.as_ref().unwrap_or(&0);
         view.update(|p| p.rows = rows);
@@ -184,9 +189,6 @@ impl Session {
     fn copy_to(&mut self, a: &CopyArgs) {
         let started = Instant::now();
         let sql = format!("COPY {} TO STDOUT {}", a.target, a.options);
-        if !self.precheck(a) {
-            return;
-        }
         let dest = match &a.file {
             CopyFile::Path(p) => Some(PathBuf::from(p)),
             _ => None,
@@ -208,10 +210,10 @@ impl Session {
             let ctrl_c = tokio::signal::ctrl_c();
             tokio::pin!(ctrl_c);
             let mut written = 0u64;
-            loop {
+            let stopped = loop {
                 tokio::select! {
                     item = out.next() => match item {
-                        None => break,
+                        None => return Ok(()),
                         Some(Err(e)) => return Err(Fail::Db(e)),
                         Some(Ok(data)) => {
                             let res = match file.as_mut() {
@@ -219,16 +221,17 @@ impl Session {
                                 None => io::stdout().write_all(&data),
                             };
                             if let Err(e) = res {
-                                return Err(Fail::Io(e));
+                                break Fail::Io(e);
                             }
                             written += data.len() as u64;
                             view.update(|p| p.bytes = written);
                         }
                     },
-                    _ = &mut ctrl_c => return Err(Fail::Cancelled),
+                    _ = &mut ctrl_c => break Fail::Cancelled,
                 }
-            }
-            Ok(())
+            };
+            out.abort().await;
+            Err(stopped)
         });
         let result = result.and_then(|()| match file.take().map(FileOut::finish).transpose() {
             Ok(_) => Ok(None),
@@ -241,28 +244,18 @@ impl Session {
         self.report(started, progress, ended, shown, kept, dest.is_none());
     }
 
-    /// Fails before COPY starts: a COPY that fails at its first step closes the connection.
+    /// Refuses what COPY FROM would refuse once started, which costs the session its connection.
     fn precheck(&mut self, a: &CopyArgs) -> bool {
-        if a.target.starts_with('(') {
-            return true;
-        }
-        let (table, cols) = match a.target.split_once('(') {
-            Some((t, c)) => (t.trim(), c.trim_end().trim_end_matches(')')),
-            None => (a.target.trim(), "1"),
-        };
-        let sql = format!("SELECT {cols} FROM {table} WHERE false");
-        let (tx, mut rx) = mpsc::channel::<ExecEvent>(32);
-        let conn = &mut self.conn;
-        let res = self.rt.block_on(async {
-            let r = conn.execute(&sql, &tx).await;
-            drop(tx);
-            while rx.recv().await.is_some() {}
-            r
-        });
-        match res {
-            Ok(()) => true,
+        let (table, columns) = split_target(&a.target);
+        let Some(pg) = self.conn.postgres_mut() else { return false };
+        match self.rt.block_on(copy_from_refusal(pg, table, &columns)) {
+            Ok(None) => true,
+            Ok(Some(why)) => {
+                self.transfer_fail(&why);
+                false
+            }
             Err(e) => {
-                eprint!("{}", format_error(&e, &sql, Backend::Postgres, &self.palette));
+                eprint!("{}", format_error(&e, "", Backend::Postgres, &self.palette));
                 self.transfer_error();
                 false
             }
@@ -364,7 +357,92 @@ fn objects(s: &DumpSummary) -> String {
 }
 
 fn table_name(target: &str) -> String {
-    target.split_once('(').map_or(target, |(t, _)| t).trim().to_string()
+    split_target(target).0.to_string()
+}
+
+/// The table and the column names of `table [(columns)]`, split outside double quotes.
+fn split_target(target: &str) -> (&str, Vec<&str>) {
+    let (mut quoted, mut open, mut start) = (false, None, 0);
+    let mut columns = Vec::new();
+    for (i, c) in target.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted && open.is_none() => {
+                open = Some(i);
+                start = i + 1;
+            }
+            ',' | ')' if !quoted && open.is_some() => {
+                columns.push(target[start..i].trim());
+                start = i + 1;
+                if c == ')' {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    columns.retain(|c| !c.is_empty());
+    (target[..open.unwrap_or(target.len())].trim(), columns)
+}
+
+/// Why COPY FROM would refuse, in the server's words and order; checked here because past its start the
+/// refusal costs the connection.
+async fn copy_from_refusal(pg: &PgConn, table: &str, columns: &[&str]) -> DbResult<Option<String>> {
+    let rel = pg
+        .rows(
+            "SELECT c.oid, c.relname::text, c.relkind::text, has_table_privilege(c.oid, 'INSERT'),
+                    has_any_column_privilege(c.oid, 'INSERT'), row_security_active(c.oid),
+                    EXISTS (SELECT FROM pg_trigger t WHERE t.tgrelid = c.oid AND t.tgtype & 69 = 69) -- INSTEAD OF INSERT, row
+             FROM pg_class c WHERE c.oid = to_regclass($1)",
+            &[(&table, Type::TEXT)],
+        )
+        .await?;
+    let Some(r) = rel.first() else {
+        return Ok(Some(format!("relation \"{table}\" does not exist")));
+    };
+    let (oid, name, kind): (u32, String, String) = (r.get(0), r.get(1), r.get(2));
+    let cols = if columns.is_empty() {
+        let sql = "SELECT attname::text, true, false, has_column_privilege($1, attnum, 'INSERT')
+                   FROM pg_attribute WHERE attrelid = $1 AND attnum > 0 AND NOT attisdropped AND attgenerated = ''";
+        pg.rows(sql, &[(&oid, Type::OID)]).await?
+    } else {
+        let sql = "SELECT l.name, a.attnum IS NOT NULL, coalesce(a.attgenerated <> '', false),
+                          coalesce(has_column_privilege($1, a.attnum, 'INSERT'), false)
+                   FROM (SELECT (parse_ident(n))[1] AS name, i FROM unnest($2::text[]) WITH ORDINALITY AS u(n, i)) l
+                   LEFT JOIN pg_attribute a ON a.attrelid = $1 AND a.attname = l.name AND a.attnum > 0 AND NOT a.attisdropped
+                   ORDER BY l.i";
+        pg.rows(sql, &[(&oid, Type::OID), (&columns, Type::TEXT_ARRAY)]).await?
+    };
+    let mut seen = HashSet::new();
+    for c in &cols {
+        let (col, exists, generated): (String, bool, bool) = (c.get(0), c.get(1), c.get(2));
+        if !exists {
+            return Ok(Some(format!("column \"{col}\" of relation \"{name}\" does not exist")));
+        }
+        if generated {
+            return Ok(Some(format!("column \"{col}\" is a generated column")));
+        }
+        if !seen.insert(col.clone()) {
+            return Ok(Some(format!("column \"{col}\" specified more than once")));
+        }
+    }
+    let (table_insert, any_insert, rls, instead_of_insert): (bool, bool, bool, bool) = (r.get(3), r.get(4), r.get(5), r.get(6));
+    if !table_insert && !(any_insert && cols.iter().all(|c| c.get::<_, bool>(3))) {
+        return Ok(Some(format!("permission denied for table {name}")));
+    }
+    if rls {
+        return Ok(Some("COPY FROM not supported with row-level security".into()));
+    }
+    if !matches!(kind.as_str(), "r" | "p" | "f") && !instead_of_insert {
+        let what = match kind.as_str() {
+            "v" => "view",
+            "m" => "materialized view",
+            "S" => "sequence",
+            _ => "non-table relation",
+        };
+        return Ok(Some(format!("cannot copy to {what} \"{name}\"")));
+    }
+    Ok(None)
 }
 
 /// Reads on a thread so the transfer can be cancelled while a read waits.
@@ -423,4 +501,85 @@ fn spawn_stdin_reader() -> mpsc::Receiver<io::Result<Vec<u8>>> {
         }
     });
     rx
+}
+
+enum Input {
+    Chunks(mpsc::Receiver<io::Result<Vec<u8>>>),
+    #[cfg(unix)]
+    Terminal(TerminalLines),
+}
+
+impl Input {
+    /// Needs the runtime entered.
+    fn stdin() -> Input {
+        #[cfg(unix)]
+        if io::stdin().is_terminal()
+            && let Ok(t) = TerminalLines::open()
+        {
+            return Input::Terminal(t);
+        }
+        Input::Chunks(spawn_stdin_reader())
+    }
+
+    async fn next(&mut self) -> Option<io::Result<Vec<u8>>> {
+        match self {
+            Input::Chunks(rx) => rx.recv().await,
+            #[cfg(unix)]
+            Input::Terminal(t) => t.next().await,
+        }
+    }
+}
+
+/// Lines typed at the terminal up to a `\.` line, read without a thread: a thread blocked in a read would
+/// go on taking the REPL's keystrokes after a cancel.
+#[cfg(unix)]
+struct TerminalLines {
+    tty: tokio::net::unix::pipe::Receiver,
+    pending: Vec<u8>,
+    done: bool,
+}
+
+#[cfg(unix)]
+impl TerminalLines {
+    /// Its own open of the terminal, so non-blocking mode doesn't reach the line editor's.
+    fn open() -> io::Result<TerminalLines> {
+        let tty = tokio::net::unix::pipe::OpenOptions::new().unchecked(true).open_receiver("/dev/tty")?;
+        Ok(TerminalLines { tty, pending: Vec::new(), done: false })
+    }
+
+    /// Cancel-safe: nothing read is lost when the future is dropped.
+    async fn next(&mut self) -> Option<io::Result<Vec<u8>>> {
+        use tokio::io::AsyncReadExt;
+        while !self.done {
+            self.pending.reserve(CHUNK);
+            match self.tty.read_buf(&mut self.pending).await {
+                Ok(0) => {
+                    self.done = true;
+                    if self.pending == b"\\." {
+                        self.pending.clear();
+                    }
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            }
+            let mut start = 0;
+            while let Some(len) = self.pending[start..].iter().position(|&b| b == b'\n') {
+                if matches!(&self.pending[start..=start + len], b"\\.\n" | b"\\.\r\n") {
+                    self.pending.truncate(start);
+                    self.done = true;
+                    break;
+                }
+                start += len + 1;
+            }
+            if !self.done && start > 0 {
+                let rest = self.pending.split_off(start);
+                return Some(Ok(std::mem::replace(&mut self.pending, rest)));
+            }
+        }
+        Some(std::mem::take(&mut self.pending)).filter(|p| !p.is_empty()).map(Ok)
+    }
 }

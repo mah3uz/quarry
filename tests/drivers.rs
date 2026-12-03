@@ -44,7 +44,7 @@ fn driver_futures_are_send(c: &mut Connection, tx: &mpsc::Sender<ExecEvent>) {
         let mut copy = pg.copy_in("").await.unwrap();
         copy.send(Bytes::new()).await.unwrap();
         copy.finish().await.unwrap();
-        pg.copy_in("").await.unwrap().abort().await;
+        pg.copy_in("").await.unwrap().abort().await.unwrap();
         pg.copy_out("").await.unwrap().next().await
     });
 }
@@ -410,24 +410,66 @@ async fn pg_copy_in_bad_data_fails_with_the_line_and_leaves_tx_state_right() {
     db.drop(c).await;
 }
 
-/// tokio-postgres can't keep the session in step after a COPY fails at Execute; the next statement
-/// must then fail as a lost connection, never take a stray reply as its own.
+/// tokio-postgres can't keep the session in step after a COPY fails at Execute, so the connection is
+/// replaced; a statement meant for the lost transaction must fail, not run and commit on its own.
+async fn assert_reconnected_with_the_transaction_failed(c: &mut Connection, e: &DbError, code: &str) {
+    assert_eq!((e.kind, e.code.as_deref()), (ErrorKind::Connection, Some(code)), "{e:?}");
+    assert!(e.message.contains("reconnected") && e.message.contains("ROLLBACK"), "{}", e.message);
+    assert!(c.in_transaction());
+    assert_eq!(c.query("INSERT INTO n VALUES (2)").await.unwrap_err().code.as_deref(), Some("25P02"));
+    q(c, "ROLLBACK").await;
+    assert!(!c.in_transaction());
+    assert_eq!(scalar(c, "SELECT count(*) FROM n").await, Value::Int(0), "nothing was committed");
+    assert_eq!(scalar(c, "SELECT 7").await, Value::Int(7), "each reply is its own request's");
+}
+
 #[tokio::test]
-async fn pg_copy_in_that_fails_to_start_closes_the_connection_loudly() {
+async fn pg_copy_in_that_fails_to_start_reconnects_and_keeps_the_transaction_failed() {
     let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_copy_start").await else { return };
     q(&mut c, "CREATE TABLE n (v int)").await;
     q(&mut c, "BEGIN").await;
     q(&mut c, "INSERT INTO n VALUES (1)").await;
     let e = c.postgres_mut().unwrap().copy_in("COPY missing FROM STDIN").await.err().unwrap();
-    assert_eq!((e.kind, e.code.as_deref()), (ErrorKind::Connection, Some("42P01")), "{e:?}");
     assert!(e.message.contains("\"missing\""), "{}", e.message);
-    assert!(!c.in_transaction(), "the transaction went with the session");
-    let e = c.query("INSERT INTO n VALUES (2)").await.unwrap_err();
-    assert_eq!(e.kind, ErrorKind::Connection, "{e:?}");
-    let mut fresh = db.connect().await;
-    assert_eq!(scalar(&mut fresh, "SELECT count(*) FROM n").await, Value::Int(0), "nothing was committed");
-    drop(c);
-    db.drop(fresh).await;
+    assert_reconnected_with_the_transaction_failed(&mut c, &e, "42P01").await;
+
+    let e = c.postgres_mut().unwrap().copy_in("COPY missing FROM STDIN").await.err().unwrap();
+    assert!(!e.message.contains("ROLLBACK") && !c.in_transaction(), "{}", e.message);
+    assert_eq!(scalar(&mut c, "SELECT 8").await, Value::Int(8));
+    db.drop(c).await;
+}
+
+/// The server refuses a view only after it has asked for the data, so the error comes at `finish`, with
+/// the stray reply still to come.
+#[tokio::test]
+async fn pg_copy_in_into_a_view_fails_at_finish_and_the_session_carries_on() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_copy_view").await else { return };
+    q(&mut c, "CREATE TABLE n (v int)").await;
+    q(&mut c, "CREATE VIEW nv AS SELECT v FROM n").await;
+    q(&mut c, "BEGIN").await;
+    q(&mut c, "INSERT INTO n VALUES (1)").await;
+    let mut copy = c.postgres_mut().unwrap().copy_in("COPY nv FROM STDIN").await.unwrap();
+    copy.send(Bytes::from_static(b"1\n")).await.unwrap();
+    let e = copy.finish().await.unwrap_err();
+    assert!(e.message.contains("cannot copy to view"), "{}", e.message);
+    assert_reconnected_with_the_transaction_failed(&mut c, &e, "42809").await;
+    db.drop(c).await;
+}
+
+/// The Ctrl-C path: the copy is abandoned before `finish` ever reads the server's refusal.
+#[tokio::test]
+async fn pg_copy_in_aborted_after_an_unread_refusal_leaves_the_session_in_step() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_copy_trigger").await else { return };
+    q(&mut c, "CREATE TABLE n (v int)").await;
+    q(&mut c, "CREATE FUNCTION no() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'no rows today'; END$$").await;
+    q(&mut c, "CREATE TRIGGER no BEFORE INSERT ON n FOR EACH STATEMENT EXECUTE FUNCTION no()").await;
+    let copy = c.postgres_mut().unwrap().copy_in("COPY n FROM STDIN").await.unwrap();
+    let e = copy.abort().await.unwrap_err();
+    assert!(e.kind == ErrorKind::Connection && e.message.contains("reconnected"), "{e:?}");
+    assert!(!c.in_transaction());
+    assert_eq!(scalar(&mut c, "SELECT 7").await, Value::Int(7));
+    assert_eq!(scalar(&mut c, "SELECT 8").await, Value::Int(8));
+    db.drop(c).await;
 }
 
 #[tokio::test]
@@ -439,7 +481,7 @@ async fn pg_copy_in_abort_or_drop_keeps_nothing() {
 
     let mut copy = c.postgres_mut().unwrap().copy_in("COPY n FROM STDIN").await.unwrap();
     copy.send(rows.clone()).await.unwrap();
-    copy.abort().await;
+    copy.abort().await.unwrap();
     assert_eq!(scalar(&mut c, "SELECT count(*) FROM n").await, Value::Int(0));
 
     let mut copy = c.postgres_mut().unwrap().copy_in("COPY n FROM STDIN").await.unwrap();
@@ -450,7 +492,7 @@ async fn pg_copy_in_abort_or_drop_keeps_nothing() {
     q(&mut c, "BEGIN").await;
     let mut copy = c.postgres_mut().unwrap().copy_in("COPY n FROM STDIN").await.unwrap();
     copy.send(rows).await.unwrap();
-    copy.abort().await;
+    copy.abort().await.unwrap();
     assert!(c.in_transaction());
     assert_eq!(c.query("SELECT 1").await.unwrap_err().code.as_deref(), Some("25P02"));
     q(&mut c, "ROLLBACK").await;
@@ -523,6 +565,21 @@ async fn pg_cancel_stops_a_long_copy_out() {
     assert!(out.next().await.is_none());
     drop(out);
     assert_eq!(scalar(&mut c, "SELECT 1").await, Value::Int(1));
+    db.drop(c).await;
+}
+
+/// Ctrl-C or a full disk ends the reading early; the next statement must not wait for the rest of the result.
+#[tokio::test]
+async fn pg_copy_out_abort_frees_the_session_at_once() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_copy_out_abort").await else { return };
+    let started = Instant::now();
+    let sql = "COPY (SELECT generate_series(1, 200000000)) TO STDOUT";
+    let mut out = c.postgres_mut().unwrap().copy_out(sql).await.unwrap();
+    assert!(out.next().await.unwrap().is_ok());
+    out.abort().await;
+    let next = tokio::time::timeout(Duration::from_secs(5), c.query("SELECT 1")).await;
+    assert_eq!(next.expect("the session is free").unwrap().rows[0][0], Value::Int(1));
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     db.drop(c).await;
 }
 

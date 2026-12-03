@@ -537,17 +537,48 @@ impl PgConn {
             Err(e) => {
                 // tokio-postgres follows a COPY that fails at Execute with CopyFail and a second Sync whose
                 // ReadyForQuery would pass as the reply to the next request, so the session can't continue.
-                self.conn_task.abort();
-                if !self.conn_task.is_finished() {
-                    let _ = (&mut self.conn_task).await;
-                }
-                self.in_tx = false;
                 let mut e = pg_err(e);
-                e.kind = ErrorKind::Connection;
-                e.message.push_str("\nThe connection was closed: COPY failed to start.");
+                self.reconnect(&mut e).await;
                 Err(e)
             }
         }
+    }
+
+    /// After a failed COPY: false when the server sent one ReadyForQuery too many, as it does when the COPY
+    /// failed before reading any data (an error that then surfaces only at `finish`, or not at all).
+    async fn in_step(&self) -> bool {
+        match self.client.simple_query("SELECT 1").await {
+            Ok(replies) => replies.iter().any(|m| matches!(m, SimpleQueryMessage::CommandComplete(_))),
+            Err(e) => e.as_db_error().is_some(),
+        }
+    }
+
+    /// Replaces a connection that can't go on. A transaction it had open becomes an aborted one, so the
+    /// statements meant for it fail until it ends instead of running and committing on their own.
+    async fn reconnect(&mut self, e: &mut DbError) {
+        self.conn_task.abort();
+        if !self.conn_task.is_finished() {
+            let _ = (&mut self.conn_task).await;
+        }
+        let in_tx = std::mem::take(&mut self.in_tx);
+        e.kind = ErrorKind::Connection;
+        let fresh = match PgConn::connect(&self.spec).await {
+            Ok(fresh) => fresh,
+            Err(re) => {
+                e.message.push_str(&format!("\nThe connection closed after the failed COPY, and reconnecting failed: {}", re.message));
+                return;
+            }
+        };
+        *self = fresh;
+        e.message.push_str("\nThe connection could not go on after the failed COPY, so quarry reconnected.");
+        if in_tx {
+            if self.client.batch_execute("BEGIN").await.is_ok() {
+                self.in_tx = true;
+                let _ = self.client.batch_execute("SELECT 1/0").await;
+            }
+            e.message.push_str(" The transaction was lost: statements fail until ROLLBACK.");
+        }
+        e.message.push_str(" Temporary tables and session settings were reset.");
     }
 
     /// Starts a `COPY … TO STDOUT`; the connection is busy until the data is read or the copy dropped.
@@ -1356,10 +1387,28 @@ impl PgCopyIn<'_> {
     /// Rows copied.
     pub async fn finish(mut self) -> DbResult<u64> {
         let res = self.sink.as_mut().finish().await.map_err(pg_err);
-        self.conn.settle(res)
+        let mut e = match self.conn.settle(res) {
+            Ok(rows) => return Ok(rows),
+            Err(e) => e,
+        };
+        if !self.conn.in_step().await {
+            self.conn.reconnect(&mut e).await;
+        }
+        Err(e)
     }
 
-    pub async fn abort(self) {}
+    /// Ends the copy, keeping none of its rows. An error means the COPY had already failed in a way that
+    /// cost the connection, which was replaced, as the message says.
+    pub async fn abort(self) -> DbResult<()> {
+        let PgCopyIn { conn, sink } = self;
+        drop(sink);
+        if conn.in_step().await {
+            return Ok(());
+        }
+        let mut e = DbError::new(ErrorKind::Connection, "COPY failed before it read any data.");
+        conn.reconnect(&mut e).await;
+        Err(e)
+    }
 }
 
 pub struct PgCopyOut<'a> {
@@ -1376,6 +1425,16 @@ impl PgCopyOut<'_> {
             self.stream = None;
         }
         Some(self.conn.settle(item?.map_err(pg_err)))
+    }
+
+    /// Stops a copy that won't be read to the end. Dropped instead, it leaves the server streaming the rest
+    /// of the result, and the next request waits for all of it.
+    pub async fn abort(mut self) {
+        if self.stream.is_none() {
+            return;
+        }
+        let _ = self.conn.canceller().cancel().await;
+        while let Some(Ok(_)) = self.next().await {}
     }
 }
 
