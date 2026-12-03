@@ -24,15 +24,25 @@ pub struct Input {
 /// Opens `path`, detecting gzip / zstd / tar / tar.gz / tar.zst by magic bytes (not extension).
 /// A pg_dump custom archive (`PGDMP`) is an error that names `pg_restore`.
 pub fn open(path: &Path) -> io::Result<Input> {
+    open_with(path, true)
+}
+
+/// Like [`open`] for a file whose scan already passed: a tar ends with its `.sql` entry instead of
+/// reading the rest of the archive for a second one.
+pub fn open_scanned(path: &Path) -> io::Result<Input> {
+    open_with(path, false)
+}
+
+fn open_with(path: &Path, whole_tar: bool) -> io::Result<Input> {
     let file = File::open(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     let meta = file.metadata()?;
     let total = meta.is_file().then_some(meta.len());
-    build(Box::new(file), Some(path), total)
+    build(Box::new(file), Some(path), total, whole_tar)
 }
 
 /// Reads a script from stdin, with the same detection as [`open`].
 pub fn stdin() -> io::Result<Input> {
-    build(Box::new(io::stdin()), None, None)
+    build(Box::new(io::stdin()), None, None, true)
 }
 
 struct Counting<R> {
@@ -48,13 +58,13 @@ impl<R: Read> Read for Counting<R> {
     }
 }
 
-fn build(raw: Stream, path: Option<&Path>, total_bytes: Option<u64>) -> io::Result<Input> {
+fn build(raw: Stream, path: Option<&Path>, total_bytes: Option<u64>, whole_tar: bool) -> io::Result<Input> {
     let label = path.map_or_else(|| "<stdin>".to_string(), |p| p.display().to_string());
     let consumed = Arc::new(AtomicU64::new(0));
     let counted: Stream = Box::new(Counting { inner: raw, count: consumed.clone() });
 
     let (compression, stream) = decompress(counted)?;
-    let (archive_entry, stream) = unpack(stream, &label)?;
+    let (archive_entry, stream) = unpack(stream, &label, whole_tar)?;
     let (origin, reader) = text(stream, &label)?;
 
     Ok(Input {
@@ -89,7 +99,7 @@ fn decompress(stream: Stream) -> io::Result<(Compression, Stream)> {
     }
 }
 
-fn unpack(stream: Stream, label: &str) -> io::Result<(Option<String>, Stream)> {
+fn unpack(stream: Stream, label: &str, whole_tar: bool) -> io::Result<(Option<String>, Stream)> {
     let (head, stream) = peek(stream, TAR_BLOCK)?;
     if head.len() < TAR_BLOCK || &head[257..262] != b"ustar" {
         return Ok((None, stream));
@@ -99,7 +109,7 @@ fn unpack(stream: Stream, label: &str) -> io::Result<(Option<String>, Stream)> {
     std::thread::Builder::new()
         .name("quarry-tar".into())
         .spawn(move || {
-            if let Err(e) = read_archive(stream, &name, &tx) {
+            if let Err(e) = read_archive(stream, &name, &tx, whole_tar) {
                 let _ = tx.send(Msg::Err(e));
             }
         })?;
@@ -151,7 +161,7 @@ impl Read for ChannelReader {
     }
 }
 
-fn read_archive(stream: Stream, label: &str, tx: &SyncSender<Msg>) -> io::Result<()> {
+fn read_archive(stream: Stream, label: &str, tx: &SyncSender<Msg>, whole_tar: bool) -> io::Result<()> {
     let mut archive = tar::Archive::new(stream);
     let mut first: Option<String> = None;
     for entry in archive.entries()? {
@@ -182,6 +192,9 @@ fn read_archive(stream: Stream, label: &str, tx: &SyncSender<Msg>) -> io::Result
             if tx.send(Msg::Data(chunk[..n].to_vec())).is_err() {
                 return Ok(());
             }
+        }
+        if !whole_tar {
+            return Ok(());
         }
     }
     if first.is_none() {
@@ -398,6 +411,19 @@ mod tests {
             assert!(err.contains("more than one .sql file"), "{err}");
             assert!(err.contains("one.sql") && err.contains("two.sql"), "{err}");
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn scanned_tar_ends_at_the_sql_entry_without_reading_the_tail() {
+        let d = dir("tarlazy");
+        let tail = vec![b'x'; 2 << 20];
+        let tar = tar_of(&[("one.sql", b"SELECT 1;\n"), ("two.sql", b"SELECT 2;\n"), ("big.bin", &tail)]);
+        let p = d.join("a.tar");
+        fs::write(&p, &tar).unwrap();
+        let mut input = open_scanned(&p).unwrap();
+        assert_eq!(read_all(&mut input).unwrap(), b"SELECT 1;\n");
+        assert!(input.consumed.load(Ordering::Relaxed) < 1 << 20, "read the tail");
         let _ = fs::remove_dir_all(&d);
     }
 

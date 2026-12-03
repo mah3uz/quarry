@@ -97,6 +97,7 @@ as SQL, as MySQL users expect.
 | `\explain [analyze] query` | | all | Show the plan as a tree with costs, rows and, with `analyze`, actual times |
 | `delimiter string` | `\delimiter` | MySQL | Change the statement terminator, e.g. `delimiter //`. `delimiter ;` restores it. |
 | `\readonly [on\|off]` | | all | Toggle [read-only mode](/guides/safety#read-only-mode) |
+| `\set NAME [value]`, `\unset NAME` | | Postgres | psql variables in scripts: `ON_ERROR_STOP on\|off` stops or continues after an error; others are accepted and ignored |
 | `.load path` | `\load` | SQLite | Load a SQLite extension |
 
 ## Favourites

@@ -263,6 +263,11 @@ impl Importer {
         self.results = Some(sink);
     }
 
+    /// For `\set ON_ERROR_STOP` in the script, from the next statement on.
+    pub fn set_on_error(&mut self, on_error: OnError) {
+        self.opts.on_error = on_error;
+    }
+
     pub fn on_statement(&mut self, observer: Observer) {
         self.observer = Some(observer);
     }

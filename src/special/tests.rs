@@ -298,3 +298,14 @@ fn include_takes_import_options_before_the_file() {
     assert!(err("\\i --frm-line 3 a.sql", Postgres).contains("unknown option --frm-line"), "a typo must not run the file without it");
     assert!(err("\\i --dry-run", Postgres).contains("missing file"));
 }
+
+#[test]
+fn psql_set_and_unset_are_postgres_commands() {
+    assert_eq!(ok("\\set ON_ERROR_STOP on", Postgres), Special::Set { name: "ON_ERROR_STOP".into(), value: Some("on".into()) });
+    assert_eq!(ok("\\set ECHO 'all'", Postgres), Special::Set { name: "ECHO".into(), value: Some("all".into()) });
+    assert_eq!(ok("\\set QUIET", Postgres), Special::Set { name: "QUIET".into(), value: None });
+    assert_eq!(ok("\\unset ON_ERROR_STOP", Postgres), Special::Unset { name: "ON_ERROR_STOP".into() });
+    assert!(err("\\set ON_ERROR_STOP maybe", Postgres).contains("on or off"));
+    assert!(err("\\set", Postgres).contains("variable name"));
+    assert!(err("\\set ON_ERROR_STOP on", MySql).contains("unknown command"));
+}

@@ -229,6 +229,15 @@ impl Session {
         Flow::Continue
     }
 
+    fn set_variable(&mut self, name: &str, value: Option<&str>) {
+        static NOTED: AtomicBool = AtomicBool::new(false);
+        if name == "ON_ERROR_STOP" {
+            self.continue_on_error = !value.is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1"));
+        } else if self.interactive && !NOTED.swap(true, Ordering::Relaxed) {
+            self.msg(&self.palette.muted("Only ON_ERROR_STOP has an effect; other psql variables are accepted and ignored."));
+        }
+    }
+
     fn set_delimiter(&mut self, delim: String) {
         self.msg(&self.palette.muted(&format!("Changed delimiter to {delim}")));
         self.edit.write().unwrap().delimiter = delim;
@@ -726,6 +735,8 @@ impl Session {
                 self.out(&s);
             }
             Special::Llm { question } => self.ask_llm(&question),
+            Special::Set { name, value } => self.set_variable(&name, value.as_deref()),
+            Special::Unset { name } => self.set_variable(&name, Some("off")),
             other => self.fail(&format!("{other:?} is not available here")),
         }
         Flow::Continue
@@ -1012,7 +1023,7 @@ impl Session {
             return (true, Flow::Continue);
         }
         let input = match path {
-            Some(p) => input::open(p).map(|mut i| {
+            Some(p) => input::open_scanned(p).map(|mut i| {
                 if spool.is_some() {
                     i.info.path = None;
                 }
@@ -1028,7 +1039,7 @@ impl Session {
             }
         };
         let had_ddl = scan.as_ref().is_some_and(|s| s.ddl.is_some());
-        let (on_error, dry_run) = (opts.on_error, opts.dry_run);
+        let (mut on_error, dry_run) = (opts.on_error, opts.dry_run);
         let mut importer = Importer::new(input, scan, backend, &delimiter, self.spec.label(), opts);
         // Rows written straight to a terminal would be erased by the progress lines redrawn on stderr.
         let terminals = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
@@ -1081,6 +1092,11 @@ impl Session {
                         let _ = self.rt.block_on(self.conn.query("SAVEPOINT quarry_command"));
                     }
                     let (ok, next) = self.handle_input_checked(&text);
+                    let wanted = if self.continue_on_error { OnError::Continue } else { OnError::Stop };
+                    if wanted != on_error {
+                        importer.set_on_error(wanted);
+                        on_error = wanted;
+                    }
                     if guard {
                         let end = if ok { "RELEASE SAVEPOINT quarry_command" } else { "ROLLBACK TO SAVEPOINT quarry_command" };
                         let _ = self.rt.block_on(self.conn.query(end));
@@ -1184,8 +1200,9 @@ impl Session {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = tokio::sync::oneshot::channel();
         let halt = stop.clone();
+        let dir = spool.path.parent().map(Path::to_path_buf).unwrap_or_default();
         std::thread::spawn(move || {
-            let _ = tx.send(copy_until(&mut std::io::stdin().lock(), &mut file, &halt));
+            let _ = tx.send(copy_until(&mut std::io::stdin().lock(), &mut file, &halt, &dir));
         });
         self.wait_cancellable(rx, &stop, "Reading stdin…", "reading stdin stopped unexpectedly").map(|r| r.map(|()| spool))
     }
@@ -1494,8 +1511,19 @@ impl Drop for SpoolFile {
     }
 }
 
-fn copy_until(from: &mut impl Read, to: &mut impl Write, stop: &AtomicBool) -> std::io::Result<()> {
+const SPOOL_CHECK_EVERY: u64 = 32 << 20;
+const SPOOL_MIN_FREE: u64 = 128 << 20;
+
+fn free_bytes(dir: &Path) -> Option<u64> {
+    let out = std::process::Command::new("df").arg("-Pk").arg(dir).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let kb: u64 = text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+fn copy_until(from: &mut impl Read, to: &mut impl Write, stop: &AtomicBool, dir: &Path) -> std::io::Result<()> {
     let mut buf = vec![0u8; 256 * 1024];
+    let (mut copied, mut next_check) = (0u64, SPOOL_CHECK_EVERY);
     while !stop.load(Ordering::Relaxed) {
         let n = match from.read(&mut buf) {
             Ok(0) => return to.flush(),
@@ -1504,6 +1532,19 @@ fn copy_until(from: &mut impl Read, to: &mut impl Write, stop: &AtomicBool) -> s
             Err(e) => return Err(e),
         };
         to.write_all(&buf[..n])?;
+        copied += n as u64;
+        if copied >= next_check {
+            next_check = copied + SPOOL_CHECK_EVERY;
+            if let Some(free) = free_bytes(dir)
+                && free < SPOOL_MIN_FREE.max(copied / 10)
+            {
+                return Err(std::io::Error::other(format!(
+                    "{} is nearly full after copying {} MiB; save the script and use -f FILE, or use --no-transaction to stream it",
+                    dir.display(),
+                    copied >> 20
+                )));
+            }
+        }
     }
     Err(std::io::Error::other("cancelled"))
 }

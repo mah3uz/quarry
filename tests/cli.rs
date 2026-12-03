@@ -1053,3 +1053,19 @@ fn import_flags_complete_and_contradicting_ones_are_refused() {
     let o = quarry(&[":memory:", "--dry-run", "-e", "select 1"], None);
     assert!(!o.status.success() && stderr(&o).contains("apply to a script"), "a flag that would do nothing is an error: {}", stderr(&o));
 }
+
+#[test]
+fn psql_on_error_stop_at_the_top_of_a_script_runs_and_off_continues_past_an_error() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    let db = server_db(&url, "quarry_test_cli_set");
+    let dir = test_dir("psql-set");
+    let on = dir.join("on.sql");
+    let off = dir.join("off.sql");
+    std::fs::write(&on, "\\set ON_ERROR_STOP on\n\\set ECHO all\nselect 1 as one;\n").unwrap();
+    std::fs::write(&off, "\\set ON_ERROR_STOP off\nselect * from missing_table;\nselect 2 as two;\n").unwrap();
+    let on = quarry(&[&db, "-f", on.to_str().unwrap()], None);
+    let off = quarry(&[&db, "-f", off.to_str().unwrap()], None);
+    drop_databases(&with_database(&url, "postgres"), &["quarry_test_cli_set"]);
+    assert!(on.status.success() && stdout(&on).contains("one"), "{}{}", stdout(&on), stderr(&on));
+    assert!(stdout(&off).contains("two"), "the script went on after the error: {}{}", stdout(&off), stderr(&off));
+}
