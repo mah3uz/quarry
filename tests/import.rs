@@ -1,0 +1,467 @@
+//! The import executor against real servers, each in its own `quarry_test_import_*` database or a
+//! temp SQLite file (unreachable servers are skipped).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use quarry::conn::ConnSpec;
+use quarry::db::*;
+use quarry::import::run::{Found, Importer, Step, prescan};
+use quarry::import::{ImportOptions, OnError, TxMode, input};
+use quarry::progress::{Failure, Outcome, OutcomeKind};
+
+/// Compile-time check: the TUI runs imports on spawned tasks.
+#[allow(dead_code)]
+fn importer_futures_are_send(i: &mut Importer, c: &mut Connection) {
+    fn send<T: Send>(_: T) {}
+    send(i.step(c));
+    send(i.abort(c));
+}
+
+struct Run {
+    outcome: Outcome,
+    metas: Vec<(String, u64)>,
+    failures: Vec<Failure>,
+}
+
+async fn import(conn: &mut Connection, path: &Path, opts: ImportOptions) -> Run {
+    let backend = conn.backend();
+    let scan = prescan(|| input::open(path), backend, ";").expect("prescan");
+    let mut imp = Importer::new(input::open(path).expect("open"), Some(scan), backend, ";", "test".into(), opts);
+    let mut metas = Vec::new();
+    loop {
+        match imp.step(conn).await {
+            Step::Running => {}
+            Step::Meta { text, line } => metas.push((text, line)),
+            Step::Finished(outcome) => return Run { outcome: *outcome, metas, failures: imp.failures().to_vec() },
+        }
+    }
+}
+
+fn opts(tx: TxMode, on_error: OnError) -> ImportOptions {
+    ImportOptions { tx, on_error, ..Default::default() }
+}
+
+fn done(o: &Outcome) -> (Option<&str>, &str) {
+    match &o.result {
+        OutcomeKind::Done { objects, transactions } => (objects.as_deref(), transactions.as_deref().unwrap_or("")),
+        other => panic!("expected the import to finish, got {other:#?}"),
+    }
+}
+
+fn failed(o: &Outcome) -> &Failure {
+    match &o.result {
+        OutcomeKind::Failed(f) => f,
+        other => panic!("expected the import to fail, got {other:#?}"),
+    }
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dumps").join(name)
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("quarry-import-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+fn write(name: &str, content: impl AsRef<[u8]>) -> PathBuf {
+    let path = scratch(name);
+    std::fs::write(&path, content).unwrap();
+    path
+}
+
+async fn q(conn: &mut Connection, sql: &str) -> ResultSet {
+    conn.query(sql).await.unwrap_or_else(|e| panic!("{sql}\n  failed: {e:?}"))
+}
+
+async fn one(conn: &mut Connection, sql: &str) -> String {
+    q(conn, sql).await.rows.first().and_then(|r| r.first()).map(|v| v.display().into_owned()).unwrap_or_default()
+}
+
+fn server_spec(env: &str, default: &str) -> ConnSpec {
+    let url = std::env::var(env).unwrap_or_else(|_| default.to_string());
+    let mut spec = ConnSpec::parse(&url).expect("valid test URL");
+    spec.connect_timeout = Some(Duration::from_secs(3));
+    spec
+}
+
+fn pg_admin() -> ConnSpec {
+    server_spec("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres")
+}
+
+fn my_admin() -> ConnSpec {
+    server_spec("QUARRY_TEST_MYSQL", "mysql://root@127.0.0.1:3306")
+}
+
+/// A throwaway server database named `quarry_test_import_<tag>`.
+struct TestDb {
+    admin: ConnSpec,
+    spec: ConnSpec,
+    name: String,
+}
+
+impl TestDb {
+    async fn create(admin: ConnSpec, tag: &str) -> Option<(TestDb, Connection)> {
+        let mut conn = match Connection::connect(&admin).await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("SKIP: {} not reachable at {} ({e})", admin.backend, admin.display_url());
+                return None;
+            }
+        };
+        let name = format!("quarry_test_import_{tag}");
+        let force = if admin.backend == Backend::Postgres { " WITH (FORCE)" } else { "" };
+        q(&mut conn, &format!("DROP DATABASE IF EXISTS {name}{force}")).await;
+        q(&mut conn, &format!("CREATE DATABASE {name}")).await;
+        let spec = ConnSpec { database: Some(name.clone()), ..admin.clone() };
+        let db = Connection::connect(&spec).await.expect("connect to test database");
+        Some((TestDb { admin, spec, name }, db))
+    }
+
+    async fn connect(&self) -> Connection {
+        Connection::connect(&self.spec).await.expect("connect to test database")
+    }
+
+    async fn drop(self, conn: Connection) {
+        drop(conn);
+        let mut admin = Connection::connect(&self.admin).await.expect("admin connection");
+        let force = if self.admin.backend == Backend::Postgres { " WITH (FORCE)" } else { "" };
+        q(&mut admin, &format!("DROP DATABASE IF EXISTS {}{force}", self.name)).await;
+    }
+}
+
+async fn sqlite(name: &str) -> (PathBuf, Connection) {
+    let path = scratch(name);
+    let _ = std::fs::remove_file(&path);
+    let spec = ConnSpec::parse(&format!("sqlite://{}", path.display())).expect("sqlite URL");
+    (path, Connection::connect(&spec).await.expect("open sqlite file"))
+}
+
+async fn check_pg_fixture(c: &mut Connection) {
+    assert_eq!(one(c, "SELECT count(*) FROM public.customers").await, "3");
+    assert_eq!(one(c, "SELECT count(*) FROM public.orders").await, "3");
+    assert_eq!(one(c, "SELECT encode(avatar, 'hex') FROM public.customers WHERE id = 1").await, "00ff");
+    assert_eq!(one(c, "SELECT note FROM public.customers WHERE id = 2").await, "tab\there\nnewline");
+    assert_eq!(one(c, "SELECT note FROM public.customers WHERE id = 3").await, "back\\slash \\. not end");
+    assert_eq!(one(c, "SELECT meta::text FROM public.orders WHERE id = 1").await, r#"{"k": "v; x"}"#);
+    assert_eq!(one(c, "SELECT string_agg(id::text, ',') FROM public.big_orders").await, "3", "the view works");
+    assert_eq!(one(c, "SELECT last_value FROM public.customers_id_seq").await, "3");
+    q(c, "UPDATE public.customers SET name = 'Ann' WHERE id = 1").await;
+    assert_eq!(one(c, "SELECT created > '2026-06-01' FROM public.customers WHERE id = 1").await, "true", "the trigger fires");
+}
+
+#[tokio::test]
+async fn pg_plain_dump_loads_in_one_transaction() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg").await else { return };
+    let run = import(&mut c, &fixture("pg18_plain.sql"), ImportOptions::default()).await;
+    let (objects, tx) = done(&run.outcome);
+    assert_eq!(tx, "1 transaction");
+    assert_eq!(objects, Some("2 tables · 1 view · 1 function · 1 trigger · 1 index · 2 sequences"));
+    assert!(run.metas.is_empty(), "\\restrict / \\unrestrict are dropped silently: {:?}", run.metas);
+    assert_eq!(run.outcome.progress.rows, 6, "rows from both COPY blocks");
+    assert!(run.outcome.progress.detail.as_deref().unwrap_or("").starts_with("PostgreSQL 18 dump · "));
+    assert!(!c.in_transaction());
+    let mut fresh = db.connect().await;
+    check_pg_fixture(&mut fresh).await;
+    drop(fresh);
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_gzipped_dump_loads() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_gz").await else { return };
+    let path = scratch("pg18_plain.sql.gz");
+    let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(&path).unwrap(), flate2::Compression::default());
+    gz.write_all(&std::fs::read(fixture("pg18_plain.sql")).unwrap()).unwrap();
+    gz.finish().unwrap();
+    let run = import(&mut c, &path, ImportOptions::default()).await;
+    done(&run.outcome);
+    assert!(run.outcome.progress.detail.as_deref().unwrap_or("").starts_with("gzip · PostgreSQL 18 dump"));
+    assert_eq!(run.outcome.progress.bytes, std::fs::metadata(&path).unwrap().len(), "progress counts compressed bytes");
+    check_pg_fixture(&mut c).await;
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_inserts_dump_loads() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_ins").await else { return };
+    let run = import(&mut c, &fixture("pg18_inserts.sql"), ImportOptions::default()).await;
+    done(&run.outcome);
+    assert_eq!(run.outcome.progress.rows, 6);
+    check_pg_fixture(&mut c).await;
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn mysql_dump_loads_raw_binary_routines_and_views() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my").await else { return };
+    let run = import(&mut c, &fixture("mysql84.sql"), ImportOptions::default()).await;
+    let (_, tx) = done(&run.outcome);
+    assert!(tx.starts_with("autocommit off"), "{tx}");
+    assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1", "autocommit is restored");
+    assert_eq!(one(&mut c, "SELECT HEX(avatar) FROM customers WHERE id = 1").await, "00FF", "the raw 0xFF byte went as is");
+    assert_eq!(one(&mut c, "SELECT note FROM customers WHERE id = 2").await, "tab\there\nnewline");
+    assert_eq!(one(&mut c, "SELECT note FROM customers WHERE id = 3").await, "back\\slash");
+    assert_eq!(one(&mut c, "SELECT COUNT(*) FROM orders").await, "3");
+    assert_eq!(one(&mut c, "SELECT GROUP_CONCAT(id) FROM big_orders").await, "3", "the final view, not the placeholder");
+    let exists = |table: &str, column: &str, name: &str| {
+        format!("SELECT COUNT(*) FROM information_schema.{table} WHERE {column} = '{name}' AND {}", if table == "ROUTINES" { "ROUTINE_SCHEMA = DATABASE()" } else if table == "TRIGGERS" { "TRIGGER_SCHEMA = DATABASE()" } else { "TABLE_SCHEMA = DATABASE()" })
+    };
+    assert_eq!(one(&mut c, &exists("VIEWS", "TABLE_NAME", "big_orders")).await, "1");
+    assert_eq!(one(&mut c, &exists("TRIGGERS", "TRIGGER_NAME", "customers_touch")).await, "1");
+    assert_eq!(one(&mut c, &exists("ROUTINES", "ROUTINE_NAME", "add_order")).await, "1");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn sqlite_dump_with_its_own_transaction_loads_unwrapped() {
+    let (path, mut c) = sqlite("sqlite_dump.db").await;
+    let run = import(&mut c, &fixture("sqlite.sql"), ImportOptions::default()).await;
+    let (_, tx) = done(&run.outcome);
+    assert_eq!(tx, "each statement committed on its own: script manages its own transactions");
+    assert!(!c.in_transaction(), "the script's COMMIT ended its transaction");
+    assert_eq!(one(&mut c, "SELECT hex(avatar) FROM customers WHERE id = 1").await, "00FF");
+    assert_eq!(one(&mut c, "SELECT note FROM customers WHERE id = 2").await, "line1\nline2");
+    assert_eq!(one(&mut c, "SELECT group_concat(id) FROM big_orders").await, "3");
+    assert_eq!(one(&mut c, "SELECT seq FROM sqlite_sequence WHERE name = 'customers'").await, "3");
+    drop(c);
+    // The sqlite3 shell loading the same file is the reference for "identical".
+    let reference = scratch("sqlite_reference.db");
+    let _ = std::fs::remove_file(&reference);
+    let dump = |db: &Path| std::process::Command::new("sqlite3").arg(db).arg(".dump").output().unwrap().stdout;
+    let load = std::process::Command::new("sqlite3")
+        .arg("-bail")
+        .arg(&reference)
+        .stdin(std::fs::File::open(fixture("sqlite.sql")).unwrap())
+        .output();
+    match load {
+        Ok(out) if out.status.success() => {
+            let (ours, theirs) = (dump(&path), dump(&reference));
+            assert_eq!(String::from_utf8_lossy(&ours), String::from_utf8_lossy(&theirs));
+        }
+        _ => eprintln!("SKIP: sqlite3 shell not available for the reference comparison"),
+    }
+}
+
+const FAILS_AT_5: &str = "CREATE TABLE t (id int);
+INSERT INTO t VALUES (1);
+INSERT INTO t VALUES (2);
+INSERT INTO t VALUES (3);
+INSERT INTO missing VALUES (4);
+INSERT INTO t VALUES (5);
+";
+
+#[tokio::test]
+async fn pg_failure_rolls_everything_back() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_rollback").await else { return };
+    let run = import(&mut c, &write("rollback-pg.sql", FAILS_AT_5), ImportOptions::default()).await;
+    let f = failed(&run.outcome);
+    assert_eq!(f.location.as_deref(), Some("rollback-pg.sql:5"));
+    assert_eq!((f.statement_index, f.statement_line, f.code.as_deref()), (Some(5), Some(5), Some("42P01")));
+    assert_eq!(f.statement.as_deref(), Some("INSERT INTO missing VALUES (4)"));
+    assert_eq!(f.state, "Rolled back — nothing changed.");
+    assert_eq!(one(&mut c, "SELECT to_regclass('public.t') IS NULL").await, "true", "the CREATE TABLE was rolled back too");
+    assert!(!c.in_transaction());
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn sqlite_failure_rolls_everything_back() {
+    let (_, mut c) = sqlite("rollback.db").await;
+    let run = import(&mut c, &write("rollback-lite.sql", FAILS_AT_5), ImportOptions::default()).await;
+    let f = failed(&run.outcome);
+    assert_eq!(f.statement_line, Some(5));
+    assert_eq!(f.state, "Rolled back — nothing changed.");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM sqlite_master").await, "0");
+}
+
+#[tokio::test]
+async fn mysql_failure_rolls_back_rows_and_says_ddl_stays() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_rollback").await else { return };
+    let run = import(&mut c, &write("rollback-my.sql", FAILS_AT_5), ImportOptions::default()).await;
+    let f = failed(&run.outcome);
+    assert_eq!(f.statement_line, Some(5));
+    assert!(f.state.contains("MySQL can't roll back DDL: tables created before the error remain"), "{}", f.state);
+    assert_eq!(one(&mut c, "SELECT COUNT(*) FROM t").await, "0", "the INSERTs after the DDL were rolled back");
+    assert_eq!(f.hint.as_deref(), Some("Fix it and run again with --from-line 2 to continue."));
+    assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_continue_skips_failures_with_savepoints() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_continue").await else { return };
+    let script = "CREATE TABLE t (id int PRIMARY KEY);
+INSERT INTO t VALUES (1);
+INSERT INTO t VALUES (2);
+INSERT INTO t VALUES (2);
+INSERT INTO t VALUES (3);
+INSERT INTO t VALUES (4);
+INSERT INTO t VALUES (1/0);
+INSERT INTO t VALUES (5);
+INSERT INTO t VALUES (6);
+INSERT INTO t VALUES (7);
+";
+    let run = import(&mut c, &write("continue.sql", script), opts(TxMode::Auto, OnError::Continue)).await;
+    let (_, tx) = done(&run.outcome);
+    assert_eq!(tx, "1 transaction · failed at line 4, 7");
+    assert_eq!(run.outcome.progress.errors, 2);
+    assert_eq!(run.failures.iter().map(|f| f.code.as_deref().unwrap_or("")).collect::<Vec<_>>(), ["23505", "22012"]);
+    assert_eq!(one(&mut c, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t").await, "1,2,3,4,5,6,7");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_copy_into_a_missing_table_is_skipped_and_the_connection_survives() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_copy").await else { return };
+    let script = "CREATE TABLE good (id int);
+CREATE TABLE bad (id int, x no_such_type);
+COPY bad (id, x) FROM stdin;
+1\ta
+\\.
+COPY good (id, nope) FROM stdin;
+9
+\\.
+COPY good (id) FROM stdin;
+1
+2
+\\.
+INSERT INTO good VALUES (3);
+";
+    let run = import(&mut c, &write("copy.sql", script), opts(TxMode::Auto, OnError::Continue)).await;
+    let (_, tx) = done(&run.outcome);
+    assert_eq!(tx, "1 transaction · failed at line 2, 3, 6");
+    let codes: Vec<&str> = run.failures.iter().map(|f| f.code.as_deref().unwrap_or("")).collect();
+    assert_eq!(codes, ["42704", "42P01", "42703"]);
+    assert_eq!(run.outcome.progress.rows, 3);
+    assert_eq!(one(&mut c, "SELECT string_agg(id::text, ',' ORDER BY id) FROM good").await, "1,2,3");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_from_line_skips_statements_and_copy_blocks_before_it() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_from").await else { return };
+    q(&mut c, "CREATE TABLE t (id int)").await;
+    let script = "INSERT INTO t VALUES (1);
+COPY t (id) FROM stdin;
+2
+\\.
+INSERT INTO t VALUES (3);
+\\echo hello
+INSERT INTO t VALUES (4);
+";
+    let o = ImportOptions { from_line: Some(3), ..Default::default() };
+    let run = import(&mut c, &write("from.sql", script), o).await;
+    done(&run.outcome);
+    assert_eq!(run.metas, [("\\echo hello".to_string(), 6)], "client commands go back to the caller");
+    assert_eq!(one(&mut c, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t").await, "3,4");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn dry_run_counts_and_changes_nothing() {
+    let (_, mut c) = sqlite("dry.db").await;
+    q(&mut c, "CREATE TABLE t (a)").await;
+    let script = "CREATE TABLE u (a);\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\nINSERT INTO t VALUES (3);\nDELETE FROM t;\n";
+    let path = write("dry.sql", script);
+    let scan = prescan(|| input::open(&path), Backend::Sqlite, ";").unwrap();
+    assert_eq!(scan.statements, 5);
+    assert_eq!(scan.destructive, [Found { line: 5, what: "DELETE without a WHERE clause affects every row".into() }]);
+    assert_eq!(scan.ddl, Some(Found { line: 1, what: "CREATE".into() }));
+    let run = import(&mut c, &path, ImportOptions { dry_run: true, ..Default::default() }).await;
+    let (objects, tx) = done(&run.outcome);
+    assert_eq!(objects, Some("3 INSERT · 1 CREATE · 1 DELETE"));
+    assert_eq!(tx, "dry run: would run as 1 transaction");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "0");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM sqlite_master WHERE name = 'u'").await, "0");
+}
+
+#[tokio::test]
+async fn single_transaction_refuses_a_script_with_its_own_commit() {
+    let (_, mut c) = sqlite("single.db").await;
+    let run = import(&mut c, &fixture("sqlite.sql"), opts(TxMode::Single, OnError::Stop)).await;
+    let f = failed(&run.outcome);
+    assert!(f.message.contains("BEGIN at line 2"), "{}", f.message);
+    assert_eq!(f.state, "Nothing was executed.");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM sqlite_master").await, "0");
+}
+
+#[tokio::test]
+async fn invalid_utf8_fails_its_statement_on_sqlite() {
+    let (_, mut c) = sqlite("utf8.db").await;
+    let run = import(&mut c, &write("latin1.sql", b"CREATE TABLE t (a);\nINSERT INTO t VALUES ('caf\xe9');\n"), ImportOptions::default()).await;
+    let f = failed(&run.outcome);
+    assert!(f.message.starts_with("line 2 is not valid UTF-8"), "{}", f.message);
+    assert_eq!(f.state, "Rolled back — nothing changed.");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM sqlite_master").await, "0");
+}
+
+#[tokio::test]
+async fn pg_abort_rolls_back() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_abort").await else { return };
+    let mut script = String::from("CREATE TABLE t (id int);\n");
+    for i in 0..3000 {
+        script.push_str(&format!("INSERT INTO t VALUES ({i});\n"));
+    }
+    let path = write("abort.sql", script);
+    let scan = prescan(|| input::open(&path), Backend::Postgres, ";").unwrap();
+    let mut imp = Importer::new(input::open(&path).unwrap(), Some(scan), Backend::Postgres, ";", "test".into(), ImportOptions::default());
+    assert!(matches!(imp.step(&mut c).await, Step::Running), "3000 statements take more than one step");
+    assert!(imp.progress().statements > 0);
+    let o = imp.abort(&mut c).await;
+    match &o.result {
+        OutcomeKind::Cancelled { state, resume_hint } => {
+            assert_eq!(state, "Rolled back — nothing changed.");
+            assert_eq!(resume_hint, &None);
+        }
+        other => panic!("expected Cancelled, got {other:?}"),
+    }
+    assert_eq!(one(&mut c, "SELECT to_regclass('public.t') IS NULL").await, "true");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_twenty_thousand_inserts_are_fast() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_speed").await else { return };
+    let mut script = String::from("CREATE TABLE t (id int, v text);\n");
+    for i in 0..20_000 {
+        script.push_str(&format!("INSERT INTO t VALUES ({i}, 'row {i}');\n"));
+    }
+    let path = write("speed.sql", script);
+    let started = Instant::now();
+    let run = import(&mut c, &path, ImportOptions::default()).await;
+    let took = started.elapsed();
+    eprintln!("20,000 INSERTs imported in {took:?}");
+    done(&run.outcome);
+    assert_eq!(run.outcome.progress.rows, 20_000);
+    assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "20000");
+    assert!(took < Duration::from_secs(20), "took {took:?}");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_cancelled_statement_ends_the_import_with_a_resume_line() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_cancel").await else { return };
+    let script = "CREATE TABLE t (id int);\nINSERT INTO t VALUES (1);\nSELECT pg_sleep(10);\nINSERT INTO t VALUES (2);\n";
+    let path = write("cancel.sql", script);
+    let o = ImportOptions { tx: TxMode::None, on_error: OnError::Continue, ..Default::default() };
+    let mut imp = Importer::new(input::open(&path).unwrap(), None, Backend::Postgres, ";", "test".into(), o);
+    let cancel = c.cancel_handle();
+    let (step, _) = tokio::join!(imp.step(&mut c), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel().await.expect("cancel request");
+    });
+    let Step::Finished(o) = step else { panic!("a cancelled statement ends the import, even under --continue") };
+    match &o.result {
+        OutcomeKind::Cancelled { state, resume_hint } => {
+            assert_eq!(state, "2 statements before line 3 committed.");
+            assert_eq!(resume_hint.as_deref(), Some("Run it again with --from-line 3 to continue."));
+        }
+        other => panic!("expected Cancelled, got {other:?}"),
+    }
+    assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "1");
+    db.drop(c).await;
+}

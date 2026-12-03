@@ -104,7 +104,7 @@ pub fn prescan(open: impl Fn() -> io::Result<Input>, backend: Backend, delimiter
             Item::CopyEnd { .. } => scan.copy_blocks += 1,
         }
     }
-    scan.kinds.sort_by(|a, b| b.1.cmp(&a.1));
+    scan.kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
     Ok(scan)
 }
 
@@ -114,7 +114,7 @@ pub enum Step {
     Running,
     /// A client command: the caller runs it, then calls `step` again.
     Meta { text: String, line: u64 },
-    Finished(Outcome),
+    Finished(Box<Outcome>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,7 +220,7 @@ impl Importer {
     /// Runs statements for about 50 ms. A COPY block always runs to its end within one step.
     pub async fn step(&mut self, conn: &mut Connection) -> Step {
         if let Some(o) = &self.finished {
-            return Step::Finished(o.clone());
+            return Step::Finished(Box::new(o.clone()));
         }
         if !self.started {
             self.started = true;
@@ -270,14 +270,14 @@ impl Importer {
         if let Some(o) = &self.finished {
             return o.clone();
         }
-        let o = self.cancelled(conn).await;
+        let o = self.cancelled(conn, None).await;
         self.finished = Some(o.clone());
         o
     }
 
     fn finish(&mut self, o: Outcome) -> Step {
         self.finished = Some(o.clone());
-        Step::Finished(o)
+        Step::Finished(Box::new(o))
     }
 
     async fn start(&mut self, conn: &mut Connection) -> Option<Outcome> {
@@ -366,17 +366,17 @@ impl Importer {
         if let Err(e) = self.begin(conn).await {
             return self.failed(conn, line, &text, e, false).await;
         }
-        if let Some(target) = &shape.copy
-            && let Err(e) = copy_target_check(conn, target).await
-        {
-            return self.failed(conn, line, &text, e, false).await;
-        }
         let savepoint = self.opts.on_error == OnError::Continue
             && self.backend == Backend::Postgres
             && conn.in_transaction()
             && !shape.controls_tx;
         if savepoint && let Err(e) = control(conn, &format!("SAVEPOINT {SAVEPOINT}")).await {
             return self.failed(conn, line, &text, e, false).await;
+        }
+        if let Some(target) = &shape.copy
+            && let Err(e) = copy_target_check(conn, target).await
+        {
+            return self.failed(conn, line, &text, e, savepoint).await;
         }
         self.inflight = Some(line);
         let res = match &shape.copy {
@@ -518,7 +518,7 @@ impl Importer {
     /// `Some` when the import ends here.
     async fn failed(&mut self, conn: &mut Connection, line: u64, text: &str, e: DbError, savepoint: bool) -> Option<Outcome> {
         if e.kind == ErrorKind::Cancelled {
-            return Some(self.cancelled(conn).await);
+            return Some(self.cancelled(conn, Some(line)).await);
         }
         self.progress.errors += 1;
         let fatal = e.kind == ErrorKind::Connection || (self.backend == Backend::MySql && e.code.as_deref() == Some("1213"));
@@ -575,12 +575,14 @@ impl Importer {
         self.outcome(OutcomeKind::Failed(f))
     }
 
-    async fn cancelled(&mut self, conn: &mut Connection) -> Outcome {
-        let line = self.inflight.unwrap_or_else(|| self.reader.line());
+    /// `at`: the cancelled statement's line, or `None` when the step was dropped or between statements.
+    async fn cancelled(&mut self, conn: &mut Connection, at: Option<u64>) -> Outcome {
+        let unknown = at.is_none() && self.inflight.is_some();
+        let line = at.or(self.inflight).unwrap_or_else(|| self.reader.line());
         let rolled = self.roll_back(conn).await;
         let resume = self.uncommitted.unwrap_or(line);
         let (mut state, _) = self.state(rolled, false, resume);
-        if !rolled && self.inflight.is_some() {
+        if !rolled && unknown {
             state.push_str(&format!(" The statement at line {line} may have completed."));
         }
         let resume_hint = (self.kept > 0 && !self.user_tx).then(|| format!("Run it again with --from-line {resume} to continue."));
@@ -618,8 +620,12 @@ impl Importer {
             return ("Your transaction is still open: ROLLBACK undoes the import.".into(), None);
         }
         if lost {
-            let s = format!("The connection was lost; the server rolled back what wasn't committed. {} committed.{ddl}", statements(self.kept));
-            return (s, from);
+            let mut s = "The connection was lost; the server rolled back what wasn't committed.".to_string();
+            if self.kept > 0 {
+                s.push_str(&format!(" {} before line {resume} committed.{ddl}", statements(self.kept)));
+                return (s, from);
+            }
+            return (s, None);
         }
         if rolled && self.kept == 0 {
             let s = if ddl.is_empty() { "Rolled back — nothing changed.".to_string() } else { format!("Rolled back.{ddl}") };
@@ -637,7 +643,7 @@ impl Importer {
 
     async fn end(&mut self, conn: &mut Connection) -> Outcome {
         if self.opts.dry_run {
-            self.kinds.sort_by(|a, b| b.1.cmp(&a.1));
+            self.kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
             let kinds = self.kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(" · ");
             let objects = Some(if kinds.is_empty() { "no statements".into() } else { kinds });
             let transactions = Some(format!("dry run: would run as {}", self.plan_text()));
