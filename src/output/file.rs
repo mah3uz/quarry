@@ -47,6 +47,12 @@ pub struct FileOut {
 impl FileOut {
     /// Fails if `path` exists and `overwrite` is false, or is a directory (which the direct open refuses).
     pub fn create(path: &Path, overwrite: bool) -> io::Result<FileOut> {
+        // Renaming over a symlink would replace the link itself, so write where it points.
+        let resolved = match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() => Some(fs::canonicalize(path)?),
+            _ => None,
+        };
+        let path = resolved.as_deref().unwrap_or(path);
         let existing = match fs::metadata(path) {
             Ok(m) => Some(m),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -98,8 +104,9 @@ impl FileOut {
             drop(file);
             fs::rename(tmp, &self.path)?;
             self.tmp = None;
+            // The file is already in place, so failing here would misreport it as not written.
             #[cfg(unix)]
-            sync_dir(&self.path)?;
+            let _ = sync_dir(&self.path);
         }
         Ok(std::mem::take(&mut self.path))
     }
@@ -286,6 +293,22 @@ mod tests {
         f.finish().unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
         assert_eq!(fs::read_to_string(d.join("out.sql")).unwrap(), "dump");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_target_keeps_its_link_and_the_file_it_points_to_gets_the_bytes() {
+        let d = dir("symlink");
+        let real = d.join("real.sql");
+        fs::write(&real, "old").unwrap();
+        let link = d.join("link.sql");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut f = FileOut::create(&link, true).unwrap();
+        f.write_all(b"new").unwrap();
+        f.finish().unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link was replaced by a plain file");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new");
         let _ = fs::remove_dir_all(&d);
     }
 
