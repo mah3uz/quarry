@@ -8,10 +8,12 @@ use tokio::sync::{Notify, mpsc};
 
 use super::app::Level;
 use super::sidebar::compact_count;
-use super::worker::{AppEvent, AppSender};
+use super::worker::{AppEvent, AppSender, ConnId};
 use crate::conn::ConnSpec;
 use crate::db::{Connection, DbError, ExecEvent};
 use crate::dump::{DumpOptions, DumpSummary};
+use crate::import::run::{Importer, Prescan, Step};
+use crate::import::{ImportOptions, input};
 use crate::output::file::FileOut;
 use crate::output::{self, OutputOptions, TableFormat};
 use crate::progress::{Failure, Outcome, OutcomeKind, Progress, TransferKind};
@@ -21,6 +23,8 @@ pub enum Work {
     /// Runs `sql` (after `setup`, e.g. a search_path) and streams its rows into the file.
     Export { spec: ConnSpec, setup: Option<String>, sql: String, opts: OutputOptions, header: bool },
     Dump { spec: ConnSpec, opts: DumpOptions },
+    /// Runs the script at `JobSpec::path` on a connection of its own.
+    Import { spec: ConnSpec, scan: Prescan, opts: ImportOptions },
 }
 
 pub struct JobSpec {
@@ -45,32 +49,48 @@ pub struct Job {
     sampler: Rate,
     cancel: Arc<Notify>,
     pub cancelling: bool,
+    pub dry_run: bool,
+    /// The connection whose explorer reloads when the job ends: the import ran DDL.
+    pub refresh: Option<ConnId>,
 }
 
 impl Job {
     pub fn start(rt: &Handle, app: AppSender, id: u64, spec: JobSpec) -> Job {
-        let kind = match spec.work {
-            Work::Export { .. } => TransferKind::Export,
-            Work::Dump { .. } => TransferKind::Dump,
+        let (kind, target, dry_run) = match &spec.work {
+            Work::Export { .. } => (TransferKind::Export, home_relative(&spec.path), false),
+            Work::Dump { .. } => (TransferKind::Dump, home_relative(&spec.path), false),
+            Work::Import { spec: c, opts, .. } => (TransferKind::Import, c.label(), opts.dry_run),
         };
-        let mut progress = Progress::new(kind, spec.source.clone(), home_relative(&spec.path));
+        let mut progress = Progress::new(kind, spec.source.clone(), target);
         progress.rows_estimate = spec.rows_estimate;
+        if kind == TransferKind::Import {
+            progress.total_bytes = std::fs::metadata(&spec.path).ok().map(|m| m.len());
+        }
         let cancel = Arc::new(Notify::new());
         let first = progress.clone();
         let signal = cancel.clone();
         rt.spawn(async move {
             let report = Reporter { app: app.clone(), id, last: None };
+            let task = match kind {
+                // the importer reads and decompresses the file synchronously between statements
+                TransferKind::Import => tokio::task::spawn_blocking({
+                    let first = first.clone();
+                    move || Handle::current().block_on(run(spec, first, report, signal))
+                }),
+                _ => tokio::spawn(run(spec, first.clone(), report, signal)),
+            };
             // a panic in the transfer must still end the job, or the status bar would spin forever
-            let (outcome, size) = match tokio::spawn(run(spec, first.clone(), report, signal)).await {
+            let (outcome, size) = match task.await {
                 Ok(done) => done,
                 Err(e) => {
-                    let result = failed(&first.target, format!("internal error: {e}"), None, "No file was written.");
+                    let state = if kind == TransferKind::Import { "The import stopped; check what it left." } else { "No file was written." };
+                    let result = failed(&first.target, format!("internal error: {e}"), None, state);
                     (Outcome { elapsed: first.started.elapsed(), progress: first, result }, None)
                 }
             };
             let _ = app.send(super::Event::App(AppEvent::Job { id, event: JobEvent::Done { outcome: Box::new(outcome), size } }));
         });
-        Job { id, progress, rate: None, sampler: Rate::default(), cancel, cancelling: false }
+        Job { id, progress, rate: None, sampler: Rate::default(), cancel, cancelling: false, dry_run, refresh: None }
     }
 
     pub fn cancel(&mut self) {
@@ -114,6 +134,9 @@ impl From<DbError> for Ended {
 }
 
 async fn run(spec: JobSpec, mut p: Progress, mut report: Reporter, cancel: Arc<Notify>) -> (Outcome, Option<u64>) {
+    if let Work::Import { spec: conn, scan, opts } = spec.work {
+        return (import(&conn, &spec.path, scan, opts, p, &mut report, &cancel).await, None);
+    }
     let kept = if spec.path.exists() { "The existing file was left as it was." } else { "No file was written." };
     let ended = match FileOut::create(&spec.path, true) {
         Err(e) => Ended::Failed { message: e.to_string(), code: None },
@@ -123,6 +146,7 @@ async fn run(spec: JobSpec, mut p: Progress, mut report: Reporter, cancel: Arc<N
                     export(&spec, setup.as_deref(), &sql, opts, header, &mut out, &mut p, &mut report, &cancel).await
                 }
                 Work::Dump { spec, opts } => dump(&spec, &opts, &mut out, &mut p, &mut report, &cancel).await,
+                Work::Import { .. } => unreachable!("imports return above"),
             };
             p.bytes = out.written();
             match ended {
@@ -263,6 +287,74 @@ async fn dump(spec: &ConnSpec, opts: &DumpOptions, out: &mut FileOut, p: &mut Pr
     }
 }
 
+async fn import(spec: &ConnSpec, path: &Path, scan: Prescan, opts: ImportOptions, p: Progress, report: &mut Reporter, cancel: &Notify) -> Outcome {
+    let stopped = |p: Progress, result: OutcomeKind| Outcome { elapsed: p.started.elapsed(), progress: p, result };
+    let mut conn = tokio::select! {
+        c = Connection::connect(spec) => match c {
+            Ok(c) => c,
+            Err(e) => {
+                let result = failed(&spec.label(), e.message, e.code, "Nothing was executed.");
+                return stopped(p, result);
+            }
+        },
+        _ = cancel.notified() => return stopped(p, OutcomeKind::Cancelled { state: "Nothing was executed.".into(), resume_hint: None }),
+    };
+    let script = match input::open(path) {
+        Ok(i) => i,
+        Err(e) => {
+            let result = failed(&p.source, e.to_string(), None, "Nothing was executed.");
+            return stopped(p, result);
+        }
+    };
+    let mut importer = Importer::new(script, Some(scan), spec.backend, ";", spec.label(), opts);
+    loop {
+        let handle = conn.cancel_handle();
+        let (step, interrupted) = {
+            let step = importer.step(&mut conn);
+            tokio::pin!(step);
+            tokio::select! {
+                s = &mut step => (s, false),
+                _ = cancel.notified() => {
+                    let _ = handle.cancel().await;
+                    (step.await, true)
+                }
+            }
+        };
+        report.progress(&importer.progress());
+        match step {
+            Step::Finished(o) => return *o,
+            _ if interrupted => return importer.abort(&mut conn).await,
+            Step::Running => {}
+            Step::Meta { text, .. } if super::import::harmless(&text) => {}
+            Step::Meta { text, line } => {
+                let o = importer.abort(&mut conn).await;
+                return client_command(o, &text, line);
+            }
+        }
+    }
+}
+
+/// The script reached a client command (`\c`, `\set`) the TUI has no session to run.
+fn client_command(o: Outcome, text: &str, line: u64) -> Outcome {
+    let state = match o.result {
+        OutcomeKind::Cancelled { state, .. } => state,
+        OutcomeKind::Failed(f) => f.state,
+        OutcomeKind::Done { .. } => String::new(),
+    };
+    let command = text.split_whitespace().next().unwrap_or(text);
+    let failure = Failure {
+        location: Some(format!("{}:{line}", o.progress.source)),
+        statement_index: None,
+        code: None,
+        message: format!("client command {command} at line {line} isn't supported in the TUI; run this file with \\i in the REPL"),
+        statement: Some(text.to_string()),
+        statement_line: Some(line),
+        state,
+        hint: None,
+    };
+    Outcome { result: OutcomeKind::Failed(failure), ..o }
+}
+
 fn objects(s: &DumpSummary) -> Option<String> {
     let mut parts = Vec::new();
     for (n, one) in [(s.tables, "table"), (s.views, "view"), (s.other_objects, "other object")] {
@@ -295,6 +387,9 @@ pub struct Status {
 
 pub fn status(job: &Job) -> Status {
     let p = &job.progress;
+    if p.kind == TransferKind::Import {
+        return import_status(job);
+    }
     let head = match (job.cancelling, p.kind) {
         (true, kind) => format!("Cancelling {} of {}", noun(kind).to_lowercase(), p.source),
         (_, TransferKind::Export) => format!("Exporting {}", p.source),
@@ -312,10 +407,38 @@ pub fn status(job: &Job) -> Status {
     Status { head, fraction, facts }
 }
 
+/// `Importing shop.sql.gz  ━━━━╸━━━━━ 46% · 1.2M rows · 2,048 statements · public.orders · 12.4 MB/s`:
+/// the bar follows the bytes read, which is all that is known of the total.
+fn import_status(job: &Job) -> Status {
+    let p = &job.progress;
+    let head = match (job.cancelling, job.dry_run) {
+        (true, _) => format!("Cancelling import of {}", p.source),
+        (false, true) => format!("Dry run of {}", p.source),
+        (false, false) => format!("Importing {}", p.source),
+    };
+    let fraction = p.total_bytes.filter(|t| *t > 0).map(|t| (p.bytes as f64 / t as f64).min(0.99));
+    let mut facts = Vec::new();
+    if !job.dry_run {
+        facts.push(rows(p.rows));
+    }
+    facts.push(statements(p.statements));
+    if p.errors > 0 {
+        facts.push(format!("{} skipped", super::import::grouped(p.errors)));
+    }
+    facts.extend(p.current.clone().filter(|c| !c.is_empty()));
+    if let Some(r) = job.rate.filter(|r| *r >= 1.0) {
+        facts.push(format!("{}/s", bytes(r as u64)));
+    }
+    Status { head, fraction, facts }
+}
+
 /// The toast for a finished job.
 pub fn notice(o: &Outcome, size: Option<u64>) -> (Level, String) {
     let p = &o.progress;
     let what = noun(p.kind);
+    if p.kind == TransferKind::Import {
+        return import_notice(o);
+    }
     match &o.result {
         OutcomeKind::Done { objects, .. } => {
             let done = match p.kind {
@@ -337,6 +460,42 @@ pub fn notice(o: &Outcome, size: Option<u64>) -> (Level, String) {
     }
 }
 
+fn import_notice(o: &Outcome) -> (Level, String) {
+    let p = &o.progress;
+    match &o.result {
+        OutcomeKind::Done { objects, transactions } => {
+            let mut facts = vec![rows(p.rows), statements(p.statements)];
+            facts.extend(objects.clone());
+            facts.extend(transactions.clone());
+            facts.push(seconds(o.elapsed));
+            let level = if p.errors > 0 { Level::Warning } else { Level::Success };
+            (level, format!("Imported {} → {}", facts.join(" · "), p.target))
+        }
+        OutcomeKind::Cancelled { state, .. } => (Level::Warning, format!("Import cancelled. {state}")),
+        OutcomeKind::Failed(f) => {
+            let at = f.location.as_deref().map(|l| format!(" at {l}")).unwrap_or_default();
+            let code = f.code.as_deref().map(|c| format!(" [{c}]")).unwrap_or_default();
+            (Level::Error, format!("Import failed{at}{code}: {} {}", f.message.trim(), f.state))
+        }
+    }
+}
+
+/// A dry run's toast: the statements it found by kind and how they would commit.
+pub fn dry_run_notice(o: &Outcome) -> (Level, String) {
+    match &o.result {
+        OutcomeKind::Done { objects, transactions } => {
+            let kinds = objects.clone().unwrap_or_default();
+            let plan = transactions.as_deref().unwrap_or_default().trim_start_matches("dry run: ");
+            (Level::Info, format!("Dry run of {}: {} · {kinds} · {plan}", o.progress.source, statements(o.progress.statements)))
+        }
+        _ => import_notice(o),
+    }
+}
+
+fn statements(n: u64) -> String {
+    format!("{} statement{}", super::import::grouped(n), if n == 1 { "" } else { "s" })
+}
+
 fn noun(kind: TransferKind) -> &'static str {
     match kind {
         TransferKind::Import => "Import",
@@ -353,7 +512,7 @@ fn rows(n: u64) -> String {
     format!("{count} row{}", if n == 1 { "" } else { "s" })
 }
 
-fn bytes(n: u64) -> String {
+pub(super) fn bytes(n: u64) -> String {
     let mut scale = 1u64;
     for unit in ["B", "kB", "MB", "GB"] {
         if n < scale * 1024 {
@@ -376,7 +535,7 @@ mod tests {
     fn job(kind: TransferKind) -> Job {
         let mut progress = Progress::new(kind, "public.orders", "~/orders.csv.gz");
         progress.rows_estimate = Some(2_400_000);
-        Job { id: 1, progress, rate: None, sampler: Rate::default(), cancel: Arc::new(Notify::new()), cancelling: false }
+        Job { id: 1, progress, rate: None, sampler: Rate::default(), cancel: Arc::new(Notify::new()), cancelling: false, dry_run: false, refresh: None }
     }
 
     #[test]
@@ -436,6 +595,99 @@ mod tests {
         assert_eq!(notice(&f, None), (Level::Error, "Export failed [42P01]: relation \"x\" does not exist No file was written.".into()));
         let c = outcome(TransferKind::Dump, OutcomeKind::Cancelled { state: "No file was written.".into(), resume_hint: None });
         assert_eq!(notice(&c, None), (Level::Warning, "Dump cancelled. No file was written.".into()));
+    }
+
+    fn import_job() -> Job {
+        let mut j = job(TransferKind::Import);
+        j.progress.source = "shop.sql.gz".into();
+        j.progress.target = "postgres@local/shop".into();
+        j.progress.rows_estimate = None;
+        j.progress.total_bytes = Some(1000);
+        j.progress.bytes = 460;
+        j.progress.rows = 1_200_000;
+        j.progress.statements = 2048;
+        j.progress.current = Some("public.orders".into());
+        j
+    }
+
+    /// An import only knows how much of the file it has read, so the bar follows the bytes.
+    #[test]
+    fn import_status_shows_bytes_read_rows_statements_and_the_table() {
+        let mut j = import_job();
+        j.rate = Some(13_002_342.0);
+        let s = status(&j);
+        assert_eq!(s.head, "Importing shop.sql.gz");
+        assert!((s.fraction.unwrap() - 0.46).abs() < 1e-9);
+        assert_eq!(s.facts, ["1.2M rows", "2,048 statements", "public.orders", "12.4 MB/s"].map(String::from).to_vec());
+        j.progress.bytes = 1000;
+        assert_eq!(status(&j).fraction, Some(0.99), "full only once it has finished");
+        j.progress.errors = 3;
+        assert!(status(&j).facts.contains(&"3 skipped".to_string()));
+        j.cancelling = true;
+        assert_eq!(status(&j).head, "Cancelling import of shop.sql.gz");
+    }
+
+    #[test]
+    fn a_dry_run_says_so_and_counts_no_rows() {
+        let mut j = import_job();
+        j.dry_run = true;
+        let s = status(&j);
+        assert_eq!(s.head, "Dry run of shop.sql.gz");
+        assert_eq!(s.facts[0], "2,048 statements");
+    }
+
+    fn import_outcome(result: OutcomeKind) -> Outcome {
+        let mut progress = Progress::new(TransferKind::Import, "shop.sql.gz", "postgres@local/shop");
+        progress.rows = 2_400;
+        progress.statements = 12;
+        Outcome { progress, elapsed: Duration::from_millis(1_250), result }
+    }
+
+    #[test]
+    fn import_notices_name_where_it_failed_and_what_the_database_holds() {
+        let done = import_outcome(OutcomeKind::Done { objects: Some("3 tables".into()), transactions: Some("1 transaction".into()) });
+        assert_eq!(notice(&done, None), (Level::Success, "Imported 2,400 rows · 12 statements · 3 tables · 1 transaction · 1.2s → postgres@local/shop".into()));
+        let f = Failure {
+            location: Some("shop.sql.gz:23".into()),
+            statement_index: Some(4),
+            code: Some("42P01".into()),
+            message: "relation \"x\" does not exist".into(),
+            statement: None,
+            statement_line: Some(23),
+            state: "Rolled back — nothing changed.".into(),
+            hint: None,
+        };
+        let failed = import_outcome(OutcomeKind::Failed(f));
+        assert_eq!(
+            notice(&failed, None),
+            (Level::Error, "Import failed at shop.sql.gz:23 [42P01]: relation \"x\" does not exist Rolled back — nothing changed.".into())
+        );
+        let cancelled = import_outcome(OutcomeKind::Cancelled { state: "Rolled back — nothing changed.".into(), resume_hint: None });
+        assert_eq!(notice(&cancelled, None), (Level::Warning, "Import cancelled. Rolled back — nothing changed.".into()));
+    }
+
+    #[test]
+    fn skipped_statements_make_the_import_notice_a_warning() {
+        let mut o = import_outcome(OutcomeKind::Done { objects: None, transactions: Some("1 transaction · failed at line 9".into()) });
+        o.progress.errors = 1;
+        assert_eq!(notice(&o, None).0, Level::Warning);
+    }
+
+    #[test]
+    fn a_dry_run_notice_counts_statements_by_kind() {
+        let o = import_outcome(OutcomeKind::Done { objects: Some("10 INSERT · 2 CREATE".into()), transactions: Some("dry run: would run as 1 transaction".into()) });
+        assert_eq!(dry_run_notice(&o), (Level::Info, "Dry run of shop.sql.gz: 12 statements · 10 INSERT · 2 CREATE · would run as 1 transaction".into()));
+    }
+
+    /// `\c` mid-script would need the REPL's session; the import stops there and says why.
+    #[test]
+    fn a_client_command_becomes_a_failure_that_keeps_the_rollback_state() {
+        let aborted = import_outcome(OutcomeKind::Cancelled { state: "Rolled back — nothing changed.".into(), resume_hint: None });
+        let o = client_command(aborted, "\\c other", 40);
+        let OutcomeKind::Failed(f) = &o.result else { panic!("expected a failure") };
+        assert_eq!(f.location.as_deref(), Some("shop.sql.gz:40"));
+        assert_eq!(f.state, "Rolled back — nothing changed.");
+        assert!(f.message.starts_with("client command \\c at line 40 isn't supported in the TUI"), "{}", f.message);
     }
 
     #[test]

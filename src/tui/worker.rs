@@ -86,6 +86,7 @@ pub enum AppEvent {
     MetaReady { conn: ConnId, connection: Box<Connection> },
     Llm { tab: u64, result: Result<crate::llm::Answer, String> },
     Job { id: u64, event: super::jobs::JobEvent },
+    ImportScan { generation: u64, result: Box<Result<super::import::Detected, String>> },
 }
 
 pub type AppSender = std::sync::mpsc::Sender<crate::tui::Event>;

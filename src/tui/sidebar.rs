@@ -95,6 +95,8 @@ pub enum Action {
     Export { conn: ConnId, schema: String, name: String },
     /// Like `NewConsole`, plus the table under the cursor, which starts out checked.
     Dump { conn: ConnId, scope: Option<Scope>, database: Option<String>, table: Option<(String, String)> },
+    /// Like `NewConsole`: the database to import into.
+    Import { conn: ConnId, scope: Option<Scope>, database: Option<String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -521,6 +523,10 @@ impl Sidebar {
                 return Some(Action::Export { conn, schema, name });
             }
             KeyCode::Char('D') => return self.dump_target(),
+            KeyCode::Char('I') => {
+                let Some(Action::NewConsole { conn, scope, database }) = self.console_target() else { return None };
+                return Some(Action::Import { conn, scope, database });
+            }
             KeyCode::Char('x') if ctrl => return self.selected_conn().map(Action::Disconnect),
             KeyCode::Esc if !self.filter_text.is_empty() => {
                 self.filter_text.clear();

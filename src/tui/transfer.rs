@@ -545,6 +545,12 @@ impl TransferForm {
 
 /// `● CSV  ○ TSV …`; returns where the row ends.
 fn radios(buf: &mut Buffer, x: u16, y: u16, names: &[String], on: usize, focused: bool, theme: &Theme) -> u16 {
+    radio_row(buf, x, y, names, on, focused, &[], theme)
+}
+
+/// Like `radios`, with the choices `disabled` marks drawn faint.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn radio_row(buf: &mut Buffer, x: u16, y: u16, names: &[String], on: usize, focused: bool, disabled: &[bool], theme: &Theme) -> u16 {
     let ascii = icons::current() == IconSet::Ascii;
     let mut cx = x;
     for (i, name) in names.iter().enumerate() {
@@ -555,8 +561,10 @@ fn radios(buf: &mut Buffer, x: u16, y: u16, names: &[String], on: usize, focused
             (false, true) => "●",
             (false, false) => "○",
         };
-        let dot_st = Style::default().fg(if picked { theme.accent } else { theme.muted });
+        let off = disabled.get(i).copied().unwrap_or(false);
+        let dot_st = Style::default().fg(if off { theme.border } else if picked { theme.accent } else { theme.muted });
         let text_st = match (picked, focused) {
+            _ if off => Style::default().fg(theme.border),
             (true, true) => Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
             (true, false) | (false, true) => Style::default().fg(theme.fg),
             (false, false) => Style::default().fg(theme.muted),
@@ -569,7 +577,7 @@ fn radios(buf: &mut Buffer, x: u16, y: u16, names: &[String], on: usize, focused
     cx.saturating_sub(3)
 }
 
-fn shorten(s: &str, width: usize) -> String {
+pub(super) fn shorten(s: &str, width: usize) -> String {
     if s.width() <= width {
         return s.to_string();
     }
@@ -585,7 +593,7 @@ fn shorten(s: &str, width: usize) -> String {
 }
 
 /// `…/exports/orders.csv`: a path keeps its file name when it is too long.
-fn shorten_left(s: &str, width: usize) -> String {
+pub(super) fn shorten_left(s: &str, width: usize) -> String {
     if s.width() <= width {
         return s.to_string();
     }
