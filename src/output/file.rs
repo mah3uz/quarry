@@ -45,16 +45,13 @@ pub struct FileOut {
 }
 
 impl FileOut {
-    /// Fails if `path` is a directory, or exists and `overwrite` is false.
+    /// Fails if `path` exists and `overwrite` is false, or is a directory (which the direct open refuses).
     pub fn create(path: &Path, overwrite: bool) -> io::Result<FileOut> {
         let existing = match fs::metadata(path) {
             Ok(m) => Some(m),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        if existing.as_ref().is_some_and(fs::Metadata::is_dir) {
-            return Err(io::ErrorKind::IsADirectory.into());
-        }
         if !overwrite && existing.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
