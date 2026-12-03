@@ -59,7 +59,7 @@ UNION ALL SELECT 'pg_attrdef'::regclass::oid, a.oid, 'pg_class'::regclass::oid, 
   FROM pg_attrdef a WHERE a.oid >= 16384
 UNION ALL SELECT 'pg_constraint'::regclass::oid, k.oid,
        CASE WHEN k.contypid <> 0 THEN 'pg_type'::regclass ELSE 'pg_class'::regclass END::oid,
-       CASE WHEN k.contypid <> 0 THEN k.contypid ELSE k.conrelid END, k.contypid = 0 AND k.contype <> 'c'
+       CASE WHEN k.contypid <> 0 THEN k.contypid ELSE k.conrelid END, k.contypid = 0 AND k.contype NOT IN ('c', 'n')
   FROM pg_constraint k WHERE k.oid >= 16384
 UNION ALL SELECT 'pg_type'::regclass::oid, t.oid, 'pg_class'::regclass::oid, t.typrelid, false
   FROM pg_type t WHERE t.typrelid <> 0 AND t.oid >= 16384
@@ -79,8 +79,12 @@ UNION ALL SELECT d.classid, d.objid, d.refclassid, d.refobjid, false FROM pg_dep
          (d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass)
          OR (d.classid IN ('pg_type'::regclass, 'pg_proc'::regclass) AND d.refclassid = 'pg_type'::regclass))))";
 
-const DEPENDS: &str =
-    "SELECT classid, objid, refclassid, refobjid FROM pg_depend WHERE deptype = 'n' AND objid >= 16384 AND refobjid >= 16384";
+/// A dependent default or constraint can be split from its table to break a cycle; a prerequisite constraint may be promoted.
+const DEPENDS: &str = "\
+SELECT classid, objid, refclassid, refobjid,
+       CASE classid WHEN 'pg_attrdef'::regclass THEN 'd' WHEN 'pg_constraint'::regclass THEN 'k' END,
+       refclassid = 'pg_constraint'::regclass
+FROM pg_depend WHERE deptype = 'n' AND objid >= 16384 AND refobjid >= 16384";
 
 fn identities_sql() -> String {
     format!(
@@ -92,16 +96,25 @@ fn identities_sql() -> String {
     )
 }
 
-fn columns_sql() -> String {
+/// From Postgres 18 a NOT NULL is a named constraint (`CONSTRAINTS`), so the column flag covers older servers only.
+fn columns_sql(version: i32) -> String {
+    let compression =
+        if version >= 140000 { "CASE a.attcompression WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' END" } else { "NULL" };
     format!(
         "SELECT a.attrelid, a.attnum::int4, quote_ident(a.attname),
                 format_type(a.atttypid, a.atttypmod) || {},
                 a.attnotnull AND (a.attislocal OR c.relispartition OR NOT EXISTS (
                     SELECT 1 FROM pg_inherits h JOIN pg_attribute pa ON pa.attrelid = h.inhparent AND pa.attname = a.attname
-                    WHERE h.inhrelid = a.attrelid AND pa.attnotnull)),
+                    WHERE h.inhrelid = a.attrelid AND pa.attnotnull))
+                AND NOT EXISTS (SELECT 1 FROM pg_constraint nn WHERE nn.conrelid = a.attrelid AND nn.contype = 'n' AND a.attnum = ANY(nn.conkey)),
                 a.attidentity::text, a.attgenerated::text,
-                pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum), a.attislocal OR c.relispartition
-         FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+                pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum), a.attislocal OR c.relispartition, d.oid,
+                array_remove(ARRAY[
+                    CASE WHEN a.attstattarget >= 0 THEN 'SET STATISTICS ' || a.attstattarget END,
+                    CASE WHEN a.attstorage <> ty.typstorage THEN 'SET STORAGE '
+                        || CASE a.attstorage WHEN 'p' THEN 'PLAIN' WHEN 'e' THEN 'EXTERNAL' WHEN 'm' THEN 'MAIN' ELSE 'EXTENDED' END END,
+                    'SET COMPRESSION ' || {compression}], NULL)
+         FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_type ty ON ty.oid = a.atttypid
               LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
          WHERE a.attrelid = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attrelid, a.attnum",
         collate("a.attcollation", "a.atttypid")
@@ -110,42 +123,83 @@ fn columns_sql() -> String {
 
 const CONSTRAINTS: &str = "\
 SELECT k.conrelid, k.contype::text, k.conname::text, quote_ident(k.conname), pg_get_constraintdef(k.oid), k.convalidated,
-       k.confrelid, k.conislocal, k.conparentid <> 0
-FROM pg_constraint k WHERE k.conrelid = ANY($1) AND k.contype IN ('c', 'p', 'u', 'x', 'f')";
+       k.confrelid, k.conislocal, k.conparentid <> 0, k.oid, obj_description(k.oid, 'pg_constraint')
+FROM pg_constraint k WHERE k.conrelid = ANY($1) AND k.contype IN ('c', 'n', 'p', 'u', 'x', 'f')";
+
+fn comment_on(what: &str, comment: &str) -> String {
+    format!("coalesce(chr(10) || 'COMMENT ON ' || {what} || ' IS ' || quote_literal({comment}) || ';', '')")
+}
+
+fn trigger_state(col: &str) -> String {
+    format!("CASE {col} WHEN 'O' THEN 'ENABLE' WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'A' THEN 'ENABLE ALWAYS' END")
+}
 
 /// Post-data objects other than constraints: (relation, rank, name, statement).
-const POST: &str = "\
-SELECT i.indrelid, 1, c.relname::text, pg_get_indexdef(i.indexrelid) || ';'
-  FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+fn post_sql() -> String {
+    let qc = "quote_ident(n.nspname) || '.' || quote_ident(c.relname)";
+    format!(
+        "SELECT i.indrelid, 1, c.relname::text, pg_get_indexdef(i.indexrelid) || ';' || {index_comment}
+  FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE i.indrelid = ANY($1) AND i.indisvalid AND NOT EXISTS (
     SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid AND k.conrelid = i.indrelid AND k.contype IN ('p', 'u', 'x'))
 UNION ALL SELECT ci.indrelid, 2, c.relname::text, 'ALTER INDEX ' || quote_ident(pn.nspname) || '.' || quote_ident(pc.relname)
-    || ' ATTACH PARTITION ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ';'
+    || ' ATTACH PARTITION ' || {qc} || ';'
   FROM pg_inherits h JOIN pg_index ci ON ci.indexrelid = h.inhrelid JOIN pg_index pi ON pi.indexrelid = h.inhparent
        JOIN pg_class c ON c.oid = ci.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_class pc ON pc.oid = pi.indexrelid JOIN pg_namespace pn ON pn.oid = pc.relnamespace
   WHERE ci.indrelid = ANY($1) AND pi.indrelid = ANY($1) AND ci.indisvalid AND pi.indisvalid
-UNION ALL SELECT r.ev_class, 4, r.rulename::text, pg_get_ruledef(r.oid)
-  FROM pg_rewrite r WHERE r.ev_class = ANY($1) AND r.rulename <> '_RETURN'
+UNION ALL SELECT r.ev_class, 4, r.rulename::text, pg_get_ruledef(r.oid) || {rule_comment}
+  FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE r.ev_class = ANY($1) AND r.rulename <> '_RETURN'
 UNION ALL SELECT g.tgrelid, 5, g.tgname::text, pg_get_triggerdef(g.oid) || ';' || coalesce(
-    chr(10) || 'ALTER TABLE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' '
-    || CASE g.tgenabled WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'A' THEN 'ENABLE ALWAYS' END
-    || ' TRIGGER ' || quote_ident(g.tgname) || ';', '')
+    chr(10) || 'ALTER TABLE ' || {qc} || ' ' || nullif({state}, 'ENABLE') || ' TRIGGER ' || quote_ident(g.tgname) || ';', '')
+    || {trigger_comment}
   FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE g.tgrelid = ANY($1) AND NOT g.tgisinternal AND g.tgparentid = 0
 UNION ALL SELECT p.polrelid, 8, p.polname::text,
-    'CREATE POLICY ' || quote_ident(p.polname) || ' ON ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+    'CREATE POLICY ' || quote_ident(p.polname) || ' ON ' || {qc}
     || CASE WHEN p.polpermissive THEN '' ELSE ' AS RESTRICTIVE' END
     || ' FOR ' || CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE' ELSE 'ALL' END
-    || ' TO ' || CASE WHEN p.polroles = '{0}' THEN 'PUBLIC' ELSE array_to_string(ARRAY(
+    || ' TO ' || CASE WHEN p.polroles = '{{0}}' THEN 'PUBLIC' ELSE array_to_string(ARRAY(
         SELECT quote_ident(o.rolname) FROM pg_roles o WHERE o.oid = ANY(p.polroles) ORDER BY o.rolname), ', ') END
     || coalesce(' USING (' || pg_get_expr(p.polqual, p.polrelid) || ')', '')
-    || coalesce(' WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')', '') || ';'
+    || coalesce(' WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')', '') || ';' || {policy_comment}
   FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE p.polrelid = ANY($1)";
+  WHERE p.polrelid = ANY($1)
+UNION ALL SELECT g.tgrelid, 9, g.tgname::text,
+    'ALTER TABLE ONLY ' || {qc} || ' ' || {state} || ' TRIGGER ' || quote_ident(g.tgname) || ';'
+  FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE g.tgrelid = ANY($1) AND g.tgparentid <> 0 AND (g.tgenabled <> 'O' OR EXISTS (
+    WITH RECURSIVE up(id) AS (SELECT g.tgparentid UNION ALL SELECT a.tgparentid FROM pg_trigger a JOIN up ON a.oid = up.id)
+    SELECT 1 FROM up JOIN pg_trigger a ON a.oid = up.id WHERE a.tgenabled <> 'O'))
+UNION ALL SELECT c.oid, 10, '', 'ALTER TABLE ONLY ' || {qc} || ' REPLICA IDENTITY '
+    || CASE c.relreplident WHEN 'f' THEN 'FULL' WHEN 'n' THEN 'NOTHING' ELSE 'USING INDEX ' || quote_ident(ic.relname) END || ';'
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       LEFT JOIN pg_index ri ON ri.indrelid = c.oid AND ri.indisreplident LEFT JOIN pg_class ic ON ic.oid = ri.indexrelid
+  WHERE c.oid = ANY($1) AND c.relkind IN ('r', 'p') AND (c.relreplident IN ('f', 'n') OR (c.relreplident = 'i' AND ic.oid IS NOT NULL))",
+        index_comment = comment_on(&format!("'INDEX ' || {qc}"), "obj_description(c.oid, 'pg_class')"),
+        rule_comment = comment_on(&format!("'RULE ' || quote_ident(r.rulename) || ' ON ' || {qc}"), "obj_description(r.oid, 'pg_rewrite')"),
+        trigger_comment =
+            comment_on(&format!("'TRIGGER ' || quote_ident(g.tgname) || ' ON ' || {qc}"), "obj_description(g.oid, 'pg_trigger')"),
+        policy_comment =
+            comment_on(&format!("'POLICY ' || quote_ident(p.polname) || ' ON ' || {qc}"), "obj_description(p.oid, 'pg_policy')"),
+        state = trigger_state("g.tgenabled"),
+    )
+}
 
-const POST_LABELS: [&str; 9] =
-    ["CONSTRAINT", "INDEX", "INDEX ATTACH", "CHECK CONSTRAINT", "RULE", "TRIGGER", "FK CONSTRAINT", "ROW SECURITY", "POLICY"];
+const POST_LABELS: [&str; 11] = [
+    "CONSTRAINT",
+    "INDEX",
+    "INDEX ATTACH",
+    "CHECK CONSTRAINT",
+    "RULE",
+    "TRIGGER",
+    "FK CONSTRAINT",
+    "ROW SECURITY",
+    "POLICY",
+    "TRIGGER STATE",
+    "REPLICA IDENTITY",
+];
 
 fn not_member(class: &str, oid: &str) -> String {
     format!("NOT EXISTS (SELECT 1 FROM pg_depend dx WHERE dx.classid = '{class}'::regclass AND dx.objid = {oid} AND dx.deptype = 'e')")
@@ -169,7 +223,7 @@ fn modify(col: &str) -> String {
 
 /// Every object the dump can create, one row each with the same columns: catalog, oid, kind, schema,
 /// name, quoted name, why it can't be dumped, DDL, comment, COMMENT ON keyword, then relation flags, partition
-/// key, INHERITS clause, partition parent and bound.
+/// key, INHERITS clause, partition parent and bound, and a table's storage parameters.
 fn nodes_sql() -> String {
     let qt = "quote_ident(n.nspname) || '.' || quote_ident(t.typname)";
     let qc = "quote_ident(n.nspname) || '.' || quote_ident(c.relname)";
@@ -179,12 +233,12 @@ fn nodes_sql() -> String {
         "SELECT 'pg_namespace'::regclass::oid, n.oid, 'schema', n.nspname::text, n.nspname::text, quote_ident(n.nspname),
                 NULL::text, CASE WHEN n.nspname <> 'public' THEN 'CREATE SCHEMA ' || quote_ident(n.nspname) END,
                 CASE WHEN n.nspname <> 'public' THEN obj_description(n.oid, 'pg_namespace') END, 'SCHEMA',
-                false, false, false, false, NULL::oid, NULL::text, NULL::text, NULL::text, NULL::oid, NULL::text
+                false, false, false, false, NULL::oid, NULL::text, NULL::text, NULL::text, NULL::oid, NULL::text, NULL::text
          FROM pg_namespace n WHERE {USER_NS} AND {ns_member}
          UNION ALL
          SELECT 'pg_extension'::regclass::oid, x.oid, 'extension', n.nspname::text, x.extname::text, quote_ident(x.extname),
                 NULL, 'CREATE EXTENSION IF NOT EXISTS ' || quote_ident(x.extname) || ' WITH SCHEMA ' || quote_ident(n.nspname),
-                NULL, 'EXTENSION', false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL
+                NULL, 'EXTENSION', false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL, NULL
          FROM pg_extension x JOIN pg_namespace n ON n.oid = x.extnamespace WHERE x.oid >= 16384
          UNION ALL
          SELECT 'pg_type'::regclass::oid, t.oid, 'type', n.nspname::text, t.typname::text, {qt},
@@ -220,7 +274,7 @@ fn nodes_sql() -> String {
                     FROM pg_range r WHERE r.rngtypid = t.oid)
                 END,
                 obj_description(t.oid, 'pg_type'), CASE WHEN t.typtype = 'd' THEN 'DOMAIN' ELSE 'TYPE' END,
-                false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL
+                false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL, NULL
          FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
          WHERE {USER_NS} AND {type_member} AND t.typtype <> 'm' AND NOT EXISTS (SELECT 1 FROM pg_type e WHERE e.typarray = t.oid)
            AND (t.typrelid = 0 OR (SELECT c.relkind FROM pg_class c WHERE c.oid = t.typrelid) = 'c')
@@ -257,7 +311,7 @@ fn nodes_sql() -> String {
                     || chr(10) || ')' FROM pg_aggregate a WHERE a.aggfnoid = p.oid)
                 ELSE pg_get_functiondef(p.oid) END,
                 obj_description(p.oid, 'pg_proc'), CASE p.prokind WHEN 'p' THEN 'PROCEDURE' WHEN 'a' THEN 'AGGREGATE' ELSE 'FUNCTION' END,
-                false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL
+                false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL, NULL
          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE {USER_NS} AND {proc_member}
            AND NOT EXISTS (SELECT 1 FROM pg_depend di WHERE di.classid = 'pg_proc'::regclass AND di.objid = p.oid AND di.deptype = 'i')
          UNION ALL
@@ -282,7 +336,10 @@ fn nodes_sql() -> String {
                     FROM pg_inherits h JOIN pg_class pc ON pc.oid = h.inhparent JOIN pg_namespace pn ON pn.oid = pc.relnamespace
                     WHERE h.inhrelid = c.oid) END,
                 CASE WHEN c.relispartition THEN (SELECT h.inhparent FROM pg_inherits h WHERE h.inhrelid = c.oid) END,
-                pg_get_expr(c.relpartbound, c.oid)
+                pg_get_expr(c.relpartbound, c.oid),
+                CASE WHEN c.relkind IN ('r', 'p') THEN nullif(array_to_string(coalesce(c.reloptions, '{{}}') || coalesce((
+                    SELECT array_agg('toast.' || o) FROM pg_class tc, unnest(tc.reloptions) o WHERE tc.oid = c.reltoastrelid), '{{}}'),
+                    ', '), '') END
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
               LEFT JOIN pg_depend o ON c.relkind = 'S' AND o.classid = 'pg_class'::regclass AND o.objid = c.oid
                    AND o.refclassid = 'pg_class'::regclass AND o.refobjsubid > 0 AND o.deptype = 'a'
@@ -348,6 +405,7 @@ struct Node {
     inherits: Option<String>,
     /// The partitioned table this one is a partition of, and its bound.
     partition_of: Option<(u32, String)>,
+    reloptions: Option<String>,
 }
 
 impl Node {
@@ -367,6 +425,8 @@ struct Col {
     comment: Option<String>,
     /// False for a column an inheritance child gets from its parents; a partition's columns are all its own.
     local: bool,
+    default_oid: Option<u32>,
+    settings: Vec<String>,
 }
 
 struct Constraint {
@@ -379,6 +439,42 @@ struct Constraint {
     references: u32,
     local: bool,
     cloned: bool,
+    oid: u32,
+    comment: Option<String>,
+}
+
+impl Constraint {
+    /// A validated CHECK or NOT NULL goes in CREATE TABLE; a partition repeats its parent's because it is created on its own.
+    fn inline(&self, n: &Node) -> bool {
+        matches!(self.kind.as_str(), "c" | "n") && self.validated && (self.local || n.partition_of.is_some())
+    }
+
+    fn add(&self, n: &Node) -> String {
+        // Children get a check or NOT NULL from their parent, and partitions an FK from their partitioned table.
+        let recurse = matches!(self.kind.as_str(), "c" | "n") || (self.kind == "f" && n.partition_key.is_some());
+        let only = if recurse { "" } else { "ONLY " };
+        let comment = self.comment_on(n).map(|c| format!("\n{c}")).unwrap_or_default();
+        format!("ALTER TABLE {only}{}\n    ADD CONSTRAINT {} {};{comment}", n.qname, self.name, self.def)
+    }
+
+    fn comment_on(&self, n: &Node) -> Option<String> {
+        let c = self.comment.as_ref()?;
+        Some(format!("COMMENT ON CONSTRAINT {} ON {} IS {};", self.name, n.qname, quote_literal(c, Backend::Postgres)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Part {
+    Default(u32),
+    Check(u32),
+}
+
+#[derive(Clone)]
+struct Split {
+    part: Part,
+    table: usize,
+    label: &'static str,
+    sql: String,
 }
 
 struct Post {
@@ -396,6 +492,10 @@ struct Catalog {
     order_edges: HashSet<(usize, usize)>,
     /// What post-data objects of a relation need besides it; followed only to pick what a table filter pulls in.
     extra_edges: HashSet<(usize, usize)>,
+    /// Through a table's default or CHECK, which can be split from the table to break a cycle.
+    soft_edges: Vec<(usize, usize, Part)>,
+    /// Keys a pre-data object relies on (a view grouping by a primary key), so they are written with their table.
+    promoted: HashSet<u32>,
     /// (table oid, column) → (identity sequence, its options).
     identities: HashMap<(u32, i32), (String, String)>,
 }
@@ -433,6 +533,7 @@ impl Catalog {
                 partition_key: r.get(16),
                 inherits: r.get(17),
                 partition_of: r.get::<_, Option<u32>>(18).zip(r.get(19)),
+                reloptions: r.get(20),
             });
         }
         let index: HashMap<Key, usize> = nodes.iter().enumerate().map(|(i, n)| (n.key, i)).collect();
@@ -450,7 +551,8 @@ impl Catalog {
             }
             None
         };
-        let (mut order_edges, mut extra_edges) = (HashSet::new(), HashSet::new());
+        let (mut order_edges, mut extra_edges, mut soft_edges, mut promoted) =
+            (HashSet::new(), HashSet::new(), Vec::new(), HashSet::new());
         for r in pg.rows(DEPENDS, &[]).await? {
             let (Some((a, pa)), Some((b, pb))) = (resolve((r.get(0), r.get(1))), resolve((r.get(2), r.get(3)))) else {
                 continue;
@@ -458,7 +560,18 @@ impl Catalog {
             if a == b {
                 continue;
             }
+            let part = match r.get::<_, Option<&str>>(4) {
+                Some("d") => Some(Part::Default(r.get(1))),
+                Some("k") => Some(Part::Check(r.get(1))),
+                _ => None,
+            };
             if !pa && !pb {
+                match part {
+                    Some(part) => soft_edges.push((a, b, part)),
+                    None => _ = order_edges.insert((a, b)),
+                }
+            } else if !pa && r.get::<_, bool>(5) && nodes[b].kind.is_relation() {
+                promoted.insert(r.get(3));
                 order_edges.insert((a, b));
             } else if !nodes[b].kind.is_relation() {
                 extra_edges.insert((a, b));
@@ -471,7 +584,7 @@ impl Catalog {
             .map(|r| ((r.get(0), r.get(1)), (r.get(2), r.get(3))))
             .collect();
         let relations = nodes.iter().enumerate().filter(|(_, n)| n.kind >= Kind::Sequence).map(|(i, n)| (n.key.1, i)).collect();
-        Ok(Catalog { nodes, relations, order_edges, extra_edges, identities })
+        Ok(Catalog { nodes, relations, order_edges, extra_edges, soft_edges, promoted, identities })
     }
 
     fn sort_key(&self, i: usize) -> (Kind, &str, &str, &str) {
@@ -501,7 +614,8 @@ impl Catalog {
     fn choose(&self, wanted: &[String], search_path: &[String], db: &str) -> DbResult<Vec<usize>> {
         let mut chosen = vec![wanted.is_empty(); self.nodes.len()];
         let mut needs: HashMap<usize, Vec<usize>> = HashMap::new();
-        for &(a, b) in self.order_edges.iter().chain(&self.extra_edges) {
+        let soft = self.soft_edges.iter().map(|&(a, b, _)| (a, b));
+        for (a, b) in self.order_edges.iter().chain(&self.extra_edges).copied().chain(soft) {
             needs.entry(a).or_default().push(b);
         }
         let mut partitions: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -565,6 +679,122 @@ fn topo(sorted: &[usize], edges: &HashSet<(usize, usize)>) -> (Vec<usize>, Vec<u
     (order, stuck)
 }
 
+/// pg_dump's `--lock-wait-timeout`, fixed: a queued exclusive lock must not stall the dump and everyone behind it.
+const LOCK_WAIT: &str = "10s";
+
+const NO_USAGE: &str = "SELECT quote_ident(n.nspname) FROM pg_namespace n
+    WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' AND NOT has_schema_privilege(n.oid, 'USAGE') ORDER BY 1";
+
+/// A table truncated or rewritten after the snapshot would be copied from its new contents, which MVCC doesn't protect.
+async fn lock(pg: &PgConn, cat: &Catalog, tables: &[usize]) -> DbResult<()> {
+    if tables.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<&str> = tables.iter().map(|&i| cat.nodes[i].qname.as_str()).collect();
+    pg.rows(&format!("SET lock_timeout = '{LOCK_WAIT}'"), &[]).await?;
+    if let Err(e) = pg.rows(&format!("LOCK TABLE {} IN ACCESS SHARE MODE", list.join(", ")), &[]).await {
+        return Err(match e.code.as_deref() {
+            Some("55P03") => DbError::other(format!(
+                "can't lock the tables to dump: another session has held a conflicting lock on one of them for over {LOCK_WAIT}"
+            )),
+            _ => e,
+        });
+    }
+    pg.rows("SET lock_timeout = 0", &[]).await?;
+    let oids: Vec<u32> = tables.iter().map(|&i| cat.nodes[i].key.1).collect();
+    let p: [(&(dyn ToSql + Sync), Type); 1] = [(&oids, Type::OID_ARRAY)];
+    let changed = pg
+        .rows(
+            "SELECT c.oid::regclass::text FROM pg_class c WHERE c.oid = ANY($1) AND c.relfilenode <> 0
+               AND pg_relation_filenode(c.oid) IS DISTINCT FROM c.relfilenode ORDER BY 1",
+            &p,
+        )
+        .await?;
+    match changed.first() {
+        Some(r) => Err(DbError::other(format!(
+            "{} was truncated or rewritten while the dump was starting; run the dump again",
+            r.get::<_, String>(0)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Like pg_dump, breaks a cycle through a table's default or CHECK by writing it apart; indexes past the nodes are splits.
+fn order_pre_data(
+    cat: &Catalog,
+    chosen: &[usize],
+    columns: &HashMap<u32, Vec<Col>>,
+    constraints: &[Constraint],
+) -> DbResult<(Vec<usize>, Vec<Split>)> {
+    let mut splittable: HashMap<Part, Split> = HashMap::new();
+    let mut elsewhere: HashSet<Part> = HashSet::new();
+    for &table in chosen.iter().filter(|&&i| cat.nodes[i].kind == Kind::Table) {
+        let n = &cat.nodes[table];
+        for c in columns.get(&n.key.1).into_iter().flatten() {
+            if let (Some(oid), "", "", Some(d)) = (c.default_oid, c.identity.as_str(), c.generated.as_str(), &c.default) {
+                let sql = format!("ALTER TABLE ONLY {} ALTER COLUMN {} SET DEFAULT {d};", n.qname, c.name);
+                let part = Part::Default(oid);
+                splittable.insert(part, Split { part, table, label: "DEFAULT", sql });
+            }
+        }
+    }
+    for k in constraints.iter().filter(|k| k.kind == "c") {
+        let part = Part::Check(k.oid);
+        match cat.relations.get(&k.rel) {
+            Some(&table) if k.inline(&cat.nodes[table]) => {
+                let sql = k.add(&cat.nodes[table]);
+                splittable.insert(part, Split { part, table, label: "CHECK CONSTRAINT", sql });
+            }
+            _ => _ = elsewhere.insert(part),
+        }
+    }
+    let mut hard = cat.order_edges.clone();
+    let mut soft = Vec::new();
+    for &(a, b, part) in &cat.soft_edges {
+        if splittable.contains_key(&part) {
+            soft.push((a, b, part));
+        } else if !elsewhere.contains(&part) {
+            hard.insert((a, b));
+        }
+    }
+    let base = cat.nodes.len();
+    let mut split: Vec<Part> = Vec::new();
+    loop {
+        let mut sorted = chosen.to_vec();
+        let mut edges = hard.clone();
+        for (j, p) in split.iter().enumerate() {
+            sorted.push(base + j);
+            edges.insert((base + j, splittable[p].table));
+        }
+        for &(a, b, p) in &soft {
+            edges.insert((split.iter().position(|&q| q == p).map_or(a, |j| base + j), b));
+        }
+        let (order, stuck) = topo(&sorted, &edges);
+        if stuck.is_empty() {
+            return Ok((order, split.iter().map(|p| splittable[p].clone()).collect()));
+        }
+        let stuck: HashSet<usize> = stuck.into_iter().collect();
+        let before = split.len();
+        for &(a, b, p) in &soft {
+            if stuck.contains(&a) && stuck.contains(&b) && !split.contains(&p) {
+                split.push(p);
+            }
+        }
+        if split.len() == before {
+            let mut names: Vec<&str> = stuck.iter().filter(|&&i| i < base).map(|&i| cat.nodes[i].qname.as_str()).collect();
+            names.sort_unstable();
+            return Err(DbError::other(format!(
+                "can't order the dump: these objects depend on each other in a cycle: {}",
+                names.join(", ")
+            )));
+        }
+        split.sort_by(|p, q| {
+            let (x, y) = (&splittable[p], &splittable[q]);
+            (cat.sort_key(x.table), &x.sql).cmp(&(cat.sort_key(y.table), &y.sql))
+        });
+    }
+}
+
 pub async fn dump(
     spec: &ConnSpec,
     out: &mut (dyn Write + Send),
@@ -574,6 +804,7 @@ pub async fn dump(
     let pg = PgConn::connect(spec).await?;
     let search_path: Vec<String> =
         pg.rows("SELECT current_schemas(false)::text[]", &[]).await?.first().map(|r| r.get(0)).unwrap_or_default();
+    let version_num: i32 = pg.rows("SELECT current_setting('server_version_num')::int4", &[]).await?[0].get(0);
     for sql in SESSION {
         pg.rows(sql, &[]).await?;
     }
@@ -582,20 +813,16 @@ pub async fn dump(
 
     let cat = Catalog::load(&pg).await?;
     let chosen = cat.choose(&opts.tables, &search_path, &db)?;
-    let (order, stuck) = topo(&chosen, &cat.order_edges);
-    if !stuck.is_empty() {
-        let names: Vec<&str> = stuck.iter().map(|&i| cat.nodes[i].qname.as_str()).collect();
-        return Err(DbError::other(format!("can't order the dump: these objects depend on each other in a cycle: {}", names.join(", "))));
-    }
-    let tables: Vec<usize> = order.iter().copied().filter(|&i| cat.nodes[i].kind == Kind::Table).collect();
-    if !tables.is_empty() {
-        let list: Vec<&str> = tables.iter().map(|&i| cat.nodes[i].qname.as_str()).collect();
-        pg.rows(&format!("LOCK TABLE {} IN ACCESS SHARE MODE", list.join(", ")), &[]).await?;
-    }
-    let rels: Vec<u32> = order.iter().filter(|&&i| cat.nodes[i].kind.is_relation()).map(|&i| cat.nodes[i].key.1).collect();
+    let tables: Vec<usize> = chosen.iter().copied().filter(|&i| cat.nodes[i].kind == Kind::Table).collect();
+    lock(&pg, &cat, &tables).await?;
+    let unreadable: Vec<String> = match opts.tables.is_empty() {
+        true => pg.rows(NO_USAGE, &[]).await?.iter().map(|r| r.get(0)).collect(),
+        false => Vec::new(),
+    };
+    let rels: Vec<u32> = chosen.iter().filter(|&&i| cat.nodes[i].kind.is_relation()).map(|&i| cat.nodes[i].key.1).collect();
     let p: [(&(dyn ToSql + Sync), Type); 1] = [(&rels, Type::OID_ARRAY)];
     let mut columns: HashMap<u32, Vec<Col>> = HashMap::new();
-    for r in pg.rows(&columns_sql(), &p).await? {
+    for r in pg.rows(&columns_sql(version_num), &p).await? {
         columns.entry(r.get(0)).or_default().push(Col {
             attnum: r.get(1),
             name: r.get(2),
@@ -606,6 +833,8 @@ pub async fn dump(
             default: r.get(7),
             comment: r.get(8),
             local: r.get(9),
+            default_oid: r.get(10),
+            settings: r.get(11),
         });
     }
     let constraints: Vec<Constraint> = pg
@@ -622,17 +851,33 @@ pub async fn dump(
             references: r.get(6),
             local: r.get(7),
             cloned: r.get(8),
+            oid: r.get(9),
+            comment: r.get(10),
         })
         .collect();
-    let post = post_data(&cat, &tables, &constraints, pg.rows(POST, &p).await?);
+    let (steps, splits) = order_pre_data(&cat, &chosen, &columns, &constraints)?;
+    let order: Vec<usize> = steps.iter().copied().filter(|&i| i < cat.nodes.len()).collect();
+    let post = post_data(&cat, &tables, &constraints, pg.rows(&post_sql(), &p).await?);
 
     let mut d = Dumper { pg, out, progress, summary: DumpSummary::default() };
-    d.w(format!("-- quarry dump of {} ({version})\n\n", one_line(&db)))?;
+    d.w(format!("-- quarry dump of {} ({version})\n", one_line(&db)))?;
+    if !unreadable.is_empty() {
+        d.w(format!("-- Skipped: schemas {} (no USAGE privilege)\n", one_line(&unreadable.join(", "))))?;
+    }
+    d.w("\n")?;
     d.w(PREAMBLE)?;
     d.summary.tables = tables.len();
     if !opts.data_only {
-        for &i in &order {
-            d.pre_data(&cat, &cat.nodes[i], &columns, &constraints)?;
+        let detached: HashSet<Part> = splits.iter().map(|s| s.part).collect();
+        for &i in &steps {
+            match i.checked_sub(cat.nodes.len()) {
+                Some(j) => {
+                    let s = &splits[j];
+                    d.banner(&cat.nodes[s.table], s.label)?;
+                    d.w(format!("{}\n\n", s.sql))?;
+                }
+                None => d.pre_data(&cat, &cat.nodes[i], &columns, &constraints, &detached)?,
+            }
         }
         for &i in &order {
             let n = &cat.nodes[i];
@@ -664,7 +909,7 @@ pub async fn dump(
             (d.progress)(name.trim_end(), d.summary.rows);
             let label = POST_LABELS[item.rank];
             d.w(format!("--\n-- Name: {}; Type: {label}\n--\n\n{}\n\n", one_line(name.trim_end()), item.sql))?;
-            if label != "ROW SECURITY" && label != "INDEX ATTACH" {
+            if !matches!(label, "ROW SECURITY" | "INDEX ATTACH" | "TRIGGER STATE" | "REPLICA IDENTITY") {
                 d.summary.other_objects += 1;
             }
         }
@@ -685,16 +930,13 @@ fn post_data(cat: &Catalog, tables: &[usize], constraints: &[Constraint], rows: 
     let mut post = Vec::new();
     for k in constraints {
         let rank = match k.kind.as_str() {
-            "p" | "u" | "x" => 0,
-            "c" if !k.validated && k.local => 3,
+            "p" | "u" | "x" if !cat.promoted.contains(&k.oid) => 0,
+            "c" | "n" if !k.validated && k.local => 3,
             "f" if !k.cloned => 6,
             _ => continue,
         };
         if let Some(i) = rel(k.rel) {
-            // Children get a check from their parent, and partitions an FK from their partitioned table.
-            let only = if k.kind == "c" || (k.kind == "f" && cat.nodes[i].partition_key.is_some()) { "" } else { "ONLY " };
-            let sql = format!("ALTER TABLE {only}{}\n    ADD CONSTRAINT {} {};", cat.nodes[i].qname, k.name, k.def);
-            post.push(Post { rank, rel: i, name: k.raw_name.clone(), sql });
+            post.push(Post { rank, rel: i, name: k.raw_name.clone(), sql: k.add(&cat.nodes[i]) });
         }
     }
     for r in rows {
@@ -739,10 +981,14 @@ impl Dumper<'_> {
         n: &Node,
         columns: &HashMap<u32, Vec<Col>>,
         constraints: &[Constraint],
+        detached: &HashSet<Part>,
     ) -> DbResult<()> {
         let cols = columns.get(&n.key.1).map(Vec::as_slice).unwrap_or_default();
+        let own: Vec<&Constraint> = constraints.iter().filter(|k| k.rel == n.key.1).collect();
+        let inline: Vec<&Constraint> =
+            own.iter().copied().filter(|k| k.inline(n) && !detached.contains(&Part::Check(k.oid))).collect();
         let ddl = match n.kind {
-            Kind::Table => self.create_table(cat, n, cols, constraints),
+            Kind::Table => self.create_table(cat, n, cols, &inline, detached),
             _ => match &n.ddl {
                 Some(ddl) => ddl.trim_end().to_string(),
                 None => return Ok(()),
@@ -759,6 +1005,15 @@ impl Dumper<'_> {
                 s += &format!("COMMENT ON COLUMN {}.{} IS {};\n", n.qname, col.name, quote_literal(c, Backend::Postgres));
             }
         }
+        if n.kind == Kind::Table {
+            for c in inline.iter().filter_map(|k| k.comment_on(n)) {
+                s += &format!("{c}\n");
+            }
+            for k in own.iter().filter(|k| cat.promoted.contains(&k.oid)) {
+                s += &format!("\n{}\n", k.add(n));
+                self.summary.other_objects += 1;
+            }
+        }
         self.w(s + "\n")?;
         match n.kind {
             Kind::Table => {}
@@ -768,16 +1023,24 @@ impl Dumper<'_> {
         Ok(())
     }
 
-    fn create_table(&self, cat: &Catalog, n: &Node, cols: &[Col], constraints: &[Constraint]) -> String {
+    fn create_table(&self, cat: &Catalog, n: &Node, cols: &[Col], inline: &[&Constraint], detached: &HashSet<Part>) -> String {
         let partition = n.partition_of.is_some();
+        let split = |c: &Col| c.default_oid.is_some_and(|o| detached.contains(&Part::Default(o)));
         let mut lines = Vec::new();
         let mut alters = String::new();
         for c in cols.iter().filter(|c| !c.local) {
             if c.not_null {
                 alters += &format!(";\nALTER TABLE ONLY {} ALTER COLUMN {} SET NOT NULL", n.qname, c.name);
             }
-            if let ("", "", Some(d)) = (c.identity.as_str(), c.generated.as_str(), &c.default) {
+            if let ("", "", Some(d)) = (c.identity.as_str(), c.generated.as_str(), &c.default)
+                && !split(c)
+            {
                 alters += &format!(";\nALTER TABLE ONLY {} ALTER COLUMN {} SET DEFAULT {d}", n.qname, c.name);
+            }
+        }
+        for c in cols {
+            for setting in &c.settings {
+                alters += &format!(";\nALTER TABLE ONLY {} ALTER COLUMN {} {setting}", n.qname, c.name);
             }
         }
         for c in cols.iter().filter(|c| c.local) {
@@ -793,7 +1056,7 @@ impl Dumper<'_> {
                 }
                 ("", "s", Some(e)) => line += &format!(" GENERATED ALWAYS AS ({e}) STORED"),
                 ("", "v", Some(e)) => line += &format!(" GENERATED ALWAYS AS ({e}) VIRTUAL"),
-                (_, _, Some(d)) => line += &format!(" DEFAULT {d}"),
+                (_, _, Some(d)) if !split(c) => line += &format!(" DEFAULT {d}"),
                 _ => {}
             }
             if c.not_null {
@@ -801,13 +1064,14 @@ impl Dumper<'_> {
             }
             lines.push(line);
         }
-        for k in constraints.iter().filter(|k| k.rel == n.key.1 && k.kind == "c" && k.validated && (k.local || partition)) {
+        for k in inline {
             lines.push(format!("    CONSTRAINT {} {}", k.name, k.def));
         }
         let unlogged = if n.unlogged { "UNLOGGED " } else { "" };
         let inherits = n.inherits.as_ref().map(|s| format!("\n{s}")).unwrap_or_default();
         let key = n.partition_key.as_ref().map(|s| format!("\nPARTITION BY {s}")).unwrap_or_default();
-        format!("CREATE {unlogged}TABLE {} (\n{}\n){inherits}{key}{alters}", n.qname, lines.join(",\n"))
+        let with = n.reloptions.as_ref().map(|s| format!("\nWITH ({s})")).unwrap_or_default();
+        format!("CREATE {unlogged}TABLE {} (\n{}\n){inherits}{key}{with}{alters}", n.qname, lines.join(",\n"))
     }
 
     async fn data(
