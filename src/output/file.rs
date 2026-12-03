@@ -1,11 +1,10 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::write::GzEncoder;
 use zstd::stream::write::Encoder as ZstdEncoder;
 
-use super::sink::open_private;
 use crate::import::Compression;
 
 enum Encoder {
@@ -32,55 +31,49 @@ impl Write for Encoder {
     }
 }
 
-/// A file being written by an export or dump. Bytes go to a temporary file beside `path`,
+/// A file being written by an export or dump. Bytes go to a new temporary file beside `path`,
 /// compressed when the name ends in `.gz` or `.zst`; [`FileOut::finish`] completes the stream and
 /// renames it into place, so a cancelled or failed write never leaves a partial file at `path`.
-/// Dropping without `finish` removes the temporary file.
+/// Dropping without `finish` removes the temporary file. An existing target that is not a regular
+/// file (a FIFO, a device such as `/dev/stdout`) is written directly instead.
 pub struct FileOut {
     path: PathBuf,
-    tmp: PathBuf,
+    tmp: Option<PathBuf>,
     encoder: Option<Encoder>,
     compression: Compression,
     written: u64,
 }
 
 impl FileOut {
-    /// Creates the temporary file with private permissions (as `write_private` does).
-    /// Fails if `path` exists and `overwrite` is false.
+    /// Fails if `path` exists and `overwrite` is false, or is a directory (which the direct open refuses).
     pub fn create(path: &Path, overwrite: bool) -> io::Result<FileOut> {
-        if !overwrite && path.exists() {
+        let existing = match fs::metadata(path) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if !overwrite && existing.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("{} already exists (use --overwrite to replace it)", path.display()),
             ));
         }
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file name"))?;
-        let mut tmp_name = std::ffi::OsString::from(".");
-        tmp_name.push(name);
-        tmp_name.push(".quarry-partial");
-        let tmp = path.with_file_name(tmp_name);
-        let writer = BufWriter::new(open_private(&tmp, true)?);
+        let (tmp, file) = match existing {
+            Some(m) if !m.is_file() => (None, OpenOptions::new().write(true).open(path)?),
+            _ => {
+                let (tmp, file) = create_temp(path)?;
+                (Some(tmp), file)
+            }
+        };
         let compression = compression_for(path);
-        let encoder = match compression {
+        let mut out = FileOut { path: path.to_path_buf(), tmp, encoder: None, compression, written: 0 };
+        let writer = BufWriter::new(file);
+        out.encoder = Some(match compression {
             Compression::None => Encoder::Plain(writer),
             Compression::Gzip => Encoder::Gzip(GzEncoder::new(writer, flate2::Compression::default())),
-            Compression::Zstd => match ZstdEncoder::new(writer, 3) {
-                Ok(e) => Encoder::Zstd(e),
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e);
-                }
-            },
-        };
-        Ok(FileOut {
-            path: path.to_path_buf(),
-            tmp,
-            encoder: Some(encoder),
-            compression,
-            written: 0,
-        })
+            Compression::Zstd => Encoder::Zstd(ZstdEncoder::new(writer, 3)?),
+        });
+        Ok(out)
     }
 
     pub fn compression(&self) -> Compression {
@@ -100,19 +93,61 @@ impl FileOut {
             Encoder::Zstd(e) => e.finish()?,
         };
         let file = buffered.into_inner().map_err(|e| e.into_error())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&self.tmp, &self.path)?;
-        self.tmp = PathBuf::new();
+        if let Some(tmp) = &self.tmp {
+            file.sync_all()?;
+            drop(file);
+            fs::rename(tmp, &self.path)?;
+            self.tmp = None;
+            #[cfg(unix)]
+            sync_dir(&self.path)?;
+        }
         Ok(std::mem::take(&mut self.path))
     }
 }
 
+/// A temporary file beside `path` under a name no one can guess or claim first: `create_new` is
+/// O_EXCL, which also refuses a symlink planted at that name.
+fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+    use std::hash::{BuildHasher, Hasher};
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file name"))?;
+    for _ in 0..16 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{:016x}.quarry-partial", h.finish()));
+        let tmp = path.with_file_name(tmp_name);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("could not create a temporary file beside {}", path.display())))
+}
+
+/// Makes the rename durable: the new directory entry survives a power loss.
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> io::Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    File::open(dir)?.sync_all()
+}
+
 impl Drop for FileOut {
     fn drop(&mut self) {
-        if !self.tmp.as_os_str().is_empty() {
+        if let Some(tmp) = self.tmp.take() {
             self.encoder = None;
-            let _ = fs::remove_file(&self.tmp);
+            let _ = fs::remove_file(tmp);
         }
     }
 }
@@ -150,6 +185,10 @@ mod tests {
         d
     }
 
+    fn names(d: &Path) -> Vec<String> {
+        fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
+    }
+
     #[test]
     fn compression_follows_extension_case_insensitively() {
         assert_eq!(compression_for(Path::new("a.sql")), Compression::None);
@@ -165,7 +204,8 @@ mod tests {
         let target = d.join("out.sql.gz");
         let mut f = FileOut::create(&target, false).unwrap();
         f.write_all(b"partial").unwrap();
-        assert!(d.join(".out.sql.gz.quarry-partial").exists());
+        let names = names(&d);
+        assert!(names.len() == 1 && names[0].starts_with(".out.sql.gz.") && names[0].ends_with(".quarry-partial"), "{names:?}");
         drop(f);
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&d);
@@ -213,5 +253,91 @@ mod tests {
         f.finish().unwrap();
         assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o077, 0);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn two_writers_to_one_path_each_finish_their_own_whole_file() {
+        let d = dir("race");
+        let target = d.join("out.sql");
+        let mut a = FileOut::create(&target, true).unwrap();
+        a.write_all(&vec![b'a'; 10_000]).unwrap();
+        let mut b = FileOut::create(&target, true).unwrap();
+        b.write_all(b"b").unwrap();
+        a.finish().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), vec![b'a'; 10_000], "the first writer's file is not mixed with the second's");
+        b.finish().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"b");
+        assert_eq!(names(&d), ["out.sql"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_planted_at_the_old_temp_name_is_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("plant");
+        let victim = d.join("victim");
+        fs::write(&victim, "precious").unwrap();
+        std::os::unix::fs::symlink(&victim, d.join(".out.sql.quarry-partial")).unwrap();
+        let mut f = FileOut::create(&d.join("out.sql"), true).unwrap();
+        f.write_all(b"dump").unwrap();
+        let tmp = f.tmp.clone().unwrap();
+        assert_eq!(fs::symlink_metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o600);
+        f.finish().unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+        assert_eq!(fs::read_to_string(d.join("out.sql")).unwrap(), "dump");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_target_is_written_through_and_stays_a_fifo() {
+        use std::io::Read;
+        use std::os::unix::fs::FileTypeExt;
+        let d = dir("fifo");
+        let fifo = d.join("pipe.sql.gz");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let reader = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                flate2::read::GzDecoder::new(File::open(fifo).unwrap()).read_to_string(&mut text).unwrap();
+                text
+            })
+        };
+        let mut f = FileOut::create(&fifo, true).unwrap();
+        f.write_all(b"select 1;\n").unwrap();
+        f.finish().unwrap();
+        assert!(fs::metadata(&fifo).unwrap().file_type().is_fifo(), "the FIFO was replaced");
+        assert_eq!(reader.join().unwrap(), "select 1;\n", "compression still follows the name");
+        assert_eq!(names(&d), ["pipe.sql.gz"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_device_target_is_written_directly() {
+        use std::os::unix::fs::FileTypeExt;
+        let mut f = FileOut::create(Path::new("/dev/null"), true).unwrap();
+        f.write_all(b"x").unwrap();
+        f.finish().unwrap();
+        assert!(fs::metadata("/dev/null").unwrap().file_type().is_char_device());
+    }
+
+    #[test]
+    fn a_directory_or_missing_parent_fails_before_anything_is_written() {
+        let d = dir("isdir");
+        let err = FileOut::create(&d, true).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::IsADirectory);
+        let err = FileOut::create(&d.join("no/such/out.sql"), true).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(names(&d).is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_file_name_syncs_the_current_directory() {
+        sync_dir(Path::new("out.sql")).unwrap();
     }
 }
