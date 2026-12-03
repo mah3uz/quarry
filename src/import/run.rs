@@ -1122,11 +1122,11 @@ impl Shape {
         let w = |i: usize| up.get(i).map_or("", String::as_str);
         let first = (!w(0).is_empty()).then(|| w(0).to_string());
         let verb = if w(0) == "WITH" { classify::main_verb(text, backend) } else { first.clone() };
-        let tx = classify::transaction_effect(&head, backend);
         let controls_tx = matches!(
             w(0),
             "BEGIN" | "START" | "COMMIT" | "END" | "ABORT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "PREPARE"
         );
+        let tx = if controls_tx { classify::transaction_effect(&head, backend) } else { TxEffect::None };
         let non_tx = match (backend, w(0), w(1)) {
             (Backend::Postgres | Backend::Sqlite, "VACUUM", _) => Some("VACUUM".to_string()),
             (Backend::Sqlite, "ATTACH" | "DETACH", _) => Some(w(0).to_string()),
