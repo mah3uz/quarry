@@ -34,8 +34,9 @@ What changed in each release of quarry, newest first. Each release's section is 
 ### Changed
 
 - **Scripts run much faster.** Each statement used to start two `tput` processes when quarry wasn't on a terminal,
-  and the whole script was split again for every line read. 20,000 INSERTs into Postgres took 69 s and take 0.3 s now;
-  statements are pipelined on Postgres and sent several at a time on MySQL. Memory no longer grows with the file.
+  and the whole script was split again for every line read. 20,000 INSERTs into Postgres took 69 s and take 0.3 s now,
+  and a 100,000-row `pg_dump` loads in 0.1 s; statements are pipelined on Postgres and sent several at a time on MySQL
+  and SQLite. Memory no longer grows with the file.
 - **A script that fails part-way leaves nothing behind** on Postgres and SQLite (see above). Piped input is saved to
   a private temporary file first, so it gets the same treatment as `-f`.
 - **A script asks once about destructive statements.** Instead of a question for every `DROP`, `\i` lists them and asks
@@ -54,6 +55,14 @@ What changed in each release of quarry, newest first. Each release's section is 
   failing the whole file as not UTF-8.
 - **Triggers in sqlite3 dumps load.** A trigger that wasn't the first statement of the file was cut at the first `;` of
   its body.
+- **A `;` inside parentheses no longer ends a Postgres statement**, as in psql. A rule with several actions, the way
+  Postgres and pg_dump print it, was cut in two. Like psql, an unclosed `(` now keeps the statement open in the REPL
+  and the TUI until it closes or `\g` sends it.
+- **On MySQL, `--` starts a comment only when a space follows it**, as the server reads it: `a=a--1` is arithmetic.
+- **`\set ON_ERROR_STOP on` at the top of a psql script** stopped it at line 1. `\set` and `\unset` are accepted, and
+  `ON_ERROR_STOP` decides whether the script goes on after an error.
+- **Notices and MySQL warnings from a script** are printed as they happen, and a failing statement shows the server's
+  detail and hint.
 - **`\export` wrote only the first 1,000 rows** when you answered No to the "Fetch all?" question in a terminal, and
   said it had succeeded.
 
