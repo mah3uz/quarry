@@ -1,10 +1,12 @@
 pub mod app;
 pub mod dialogs;
+pub mod jobs;
 pub mod keymap;
 pub mod palette;
 pub mod sidebar;
 pub mod state;
 pub mod tabs;
+pub mod transfer;
 pub mod ui;
 pub mod widgets;
 pub mod worker;

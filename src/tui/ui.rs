@@ -688,11 +688,63 @@ fn draw_status(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         Some(rest) => format!("{} {rest}", crate::icons::enter()),
         None => hints,
     };
+    if let Some(job) = &app.job {
+        let line = job_line(&super::jobs::status(job), app.spinner(), &k(Action::CancelJob), theme, rx.saturating_sub(x + 3) as usize);
+        let w = line.width() as u16;
+        line.style(Style::default().bg(bar)).render(Rect { x: rx.saturating_sub(w + 2), y, width: w, height: 1 }, buf);
+        return;
+    }
     let hints = hints.as_str();
     let hw = hints.width() as u16;
     if rx > x + hw + 2 {
         buf.set_string(rx - hw - 2, y, hints, Style::default().fg(theme.muted).bg(bar));
     }
+}
+
+/// `⠹ Exporting public.orders ━━━━╸━━━━ 54% · 1.3M rows · 380k rows/s   Alt+K cancel`, losing
+/// the rate, the bar and then the counts when `width` is short.
+fn job_line(st: &super::jobs::Status, spinner: &str, cancel: &str, theme: &Theme, width: usize) -> Line<'static> {
+    let quiet = Style::default().fg(theme.muted);
+    let build = |facts: usize, bar: bool| {
+        let mut spans = vec![
+            Span::styled(spinner.to_string(), Style::default().fg(theme.accent2).add_modifier(Modifier::BOLD)),
+            Span::raw(" "),
+            Span::styled(st.head.clone(), Style::default().fg(theme.fg)),
+        ];
+        if let Some(f) = st.fraction {
+            spans.push(Span::raw("  "));
+            if bar {
+                let (full, half, empty) = if icons::current() == icons::IconSet::Ascii { ("#", "-", "-") } else { ("━", "╸", "━") };
+                let halves = (f * 20.0).round() as usize;
+                let (filled, partial) = (halves / 2, halves % 2 == 1);
+                spans.push(Span::styled(full.repeat(filled), Style::default().fg(theme.accent)));
+                if partial {
+                    spans.push(Span::styled(half, Style::default().fg(theme.accent)));
+                }
+                spans.push(Span::styled(empty.repeat(10 - filled - partial as usize), Style::default().fg(theme.border)));
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::styled(format!("{}%", (f * 100.0).floor()), Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)));
+        }
+        for fact in st.facts.iter().take(facts) {
+            spans.push(Span::styled(format!(" {} ", icons::glyph("·")), quiet));
+            spans.push(Span::styled(fact.clone(), quiet));
+        }
+        if !cancel.is_empty() {
+            spans.push(Span::styled(format!("   {cancel} cancel"), quiet));
+        }
+        Line::from(spans)
+    };
+    let n = st.facts.len();
+    let tries = (0..=n).rev().map(|f| (f, true)).chain(std::iter::once((0, false)));
+    for (facts, bar) in tries {
+        let line = build(facts, bar);
+        if line.width() <= width {
+            return line;
+        }
+    }
+    let head = truncate(&st.head, width.saturating_sub(2));
+    Line::from(vec![Span::styled(format!("{spinner} "), Style::default().fg(theme.accent2)), Span::styled(head, Style::default().fg(theme.fg))])
 }
 
 /// The card shown while a model writes SQL: a spinner, a shimmering headline, the question, the time.
@@ -829,6 +881,7 @@ fn draw_overlay(buf: &mut Buffer, screen: Rect, app: &mut App, theme: &Theme) ->
         Overlay::Prompt(p) => p.render(screen, buf, theme),
         Overlay::Text(t) => (t.render(screen, buf, theme), None),
         Overlay::Connect(c) => c.render(screen, buf, theme),
+        Overlay::Transfer(t) => t.render(screen, buf, theme),
     };
     app.areas.modal = layout;
     cursor
