@@ -394,3 +394,23 @@ fn reading_is_linear() {
     assert!(t4 < t1 * 8, "4x input took {t4:?} vs {t1:?}");
 }
 
+#[test]
+fn a_multi_line_token_closes_on_the_line_that_closes_it() {
+    for src in ["select 'a\nb'\n;\n\\echo x\n", "select $q$a\nb$q$\n;\n\\echo x\n", "select E'a\\\nb'\n;\n\\echo x\n"] {
+        let got = items(src.as_bytes(), Postgres);
+        assert_eq!(got.len(), 2, "{src:?}: {got:?}");
+        assert_eq!(got[1], Item::Meta { text: "\\echo x".into(), line: 4 });
+    }
+    let got = items(b"/* a\nb */\n\\echo x\n", Postgres);
+    assert_eq!(got, vec![Item::Meta { text: "\\echo x".into(), line: 3 }]);
+}
+
+#[test]
+fn a_routine_body_ends_at_its_end_not_at_end_of_input() {
+    let src = b"CREATE FUNCTION f() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n  SELECT 1;\n  SELECT 2;\nEND;\n\\echo after\nCOPY t FROM stdin;\nx;y\n\\.\n";
+    let got = items(src, Postgres);
+    assert!(matches!(&got[0], Item::Sql { text, .. } if text.ends_with("END")), "{got:?}");
+    assert_eq!(got[1], Item::Meta { text: "\\echo after".into(), line: 6 }, "the line after END; is at a boundary");
+    assert_eq!(got[3], Item::CopyData(b"x;y\n".to_vec()));
+}
+
