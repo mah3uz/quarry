@@ -19,8 +19,9 @@ use crate::config::Config;
 use crate::conn::ConnSpec;
 use crate::conn::ssh::Tunnel;
 use crate::db::{Backend, Catalog, Column, Connection, DbError, ErrorKind, ExecEvent, Notice, PlanNode, Row, Summary};
+use crate::import::reader::{Item, ScriptReader};
 use crate::import::run::{self as import_run, Importer, Prescan, Step};
-use crate::import::{ImportOptions, OnError, input};
+use crate::import::{ImportOptions, OnError, TxMode, input};
 use crate::output::sink::Sinks;
 use crate::progress::{Failure, Outcome as TransferOutcome, OutcomeKind, Progress, TransferKind};
 use crate::output::{self, Expanded, OutputOptions, TableFormat, pager};
@@ -84,6 +85,8 @@ pub struct Session {
     pub saved_name: Option<String>,
     /// How many statements and commands have failed, so a script can tell that one just did.
     pub errors: Cell<usize>,
+    /// Directory of each script being run, innermost last (`None`: stdin), for `\ir`.
+    pub script_dirs: Vec<Option<PathBuf>>,
 }
 
 impl Session {
@@ -204,6 +207,13 @@ impl Session {
         }
         let backend = self.conn.backend();
         match special::parse(text, backend) {
+            Some(Ok(Special::Source { path, opts })) if text.split_whitespace().next() == Some("\\ir") => {
+                let path = match self.script_dirs.last() {
+                    Some(Some(dir)) if Path::new(&path).is_relative() => dir.join(&path).to_string_lossy().into_owned(),
+                    _ => path,
+                };
+                return self.run_special(Special::Source { path, opts });
+            }
             Some(Ok(cmd)) => return self.run_special(cmd),
             Some(Err(msg)) => {
                 self.err(&msg);
@@ -940,7 +950,14 @@ impl Session {
     /// Runs a script file (`None`: stdin) through the importer: SQL mixed with client commands on
     /// their own lines, as psql and mysql input files are. Stops at the first error unless
     /// `continue_on_error`, and at `\q`, which it passes on.
-    pub fn import_script(&mut self, path: Option<&Path>, mut opts: ImportOptions) -> (bool, Flow) {
+    pub fn import_script(&mut self, path: Option<&Path>, opts: ImportOptions) -> (bool, Flow) {
+        self.script_dirs.push(path.and_then(Path::parent).map(Path::to_path_buf));
+        let r = self.run_import(path, opts);
+        self.script_dirs.pop();
+        r
+    }
+
+    fn run_import(&mut self, path: Option<&Path>, mut opts: ImportOptions) -> (bool, Flow) {
         let before = self.errors.get();
         let backend = self.conn.backend();
         let delimiter = self.delimiter();
@@ -948,11 +965,11 @@ impl Session {
         if self.continue_on_error {
             opts.on_error = OnError::Continue;
         }
-        let scan = match path {
-            Some(p) => match self.prescan(p, backend, &delimiter) {
-                Some(Ok(scan)) => Some(scan),
+        let spool = match path {
+            None if opts.tx != TxMode::None && !std::io::stdin().is_terminal() => match self.spool_stdin() {
+                Some(Ok(s)) => Some(s),
                 Some(Err(e)) => {
-                    self.fail(&e.to_string());
+                    self.fail(&format!("stdin: {e}"));
                     return (false, Flow::Continue);
                 }
                 None => {
@@ -960,9 +977,31 @@ impl Session {
                     return (false, Flow::Continue);
                 }
             },
+            _ => None,
+        };
+        let path = path.or(spool.as_ref().map(|s| s.path.as_path()));
+        let scan = match path {
+            Some(p) => {
+                let name = match &spool {
+                    Some(_) => "stdin".to_string(),
+                    None => p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()),
+                };
+                match self.prescan(p, &name, backend, &delimiter) {
+                    Some(Ok(scan)) => Some(scan),
+                    Some(Err(e)) => {
+                        self.fail(&e.to_string());
+                        return (false, Flow::Continue);
+                    }
+                    None => {
+                        self.fail("Cancelled; nothing was executed.");
+                        return (false, Flow::Continue);
+                    }
+                }
+            }
             None => None,
         };
         if let (Some(p), Some(scan)) = (path, &scan)
+            && spool.is_none()
             && !opts.dry_run
             && !self.confirm_destructive(p, scan)
         {
@@ -970,16 +1009,24 @@ impl Session {
             return (true, Flow::Continue);
         }
         let input = match path {
-            Some(p) => input::open(p),
+            Some(p) => input::open(p).map(|mut i| {
+                if spool.is_some() {
+                    i.info.path = None;
+                }
+                i
+            }),
             None => input::stdin(),
         };
-        let input = match input {
+        let mut input = match input {
             Ok(i) => i,
             Err(e) => {
                 self.fail(&e.to_string());
                 return (false, Flow::Continue);
             }
         };
+        if self.config.main.log_queries && !opts.dry_run {
+            input.reader = self.log_statements(input.reader, backend, &delimiter, opts.from_line);
+        }
         let had_ddl = scan.as_ref().is_some_and(|s| s.ddl.is_some());
         let (on_error, dry_run) = (opts.on_error, opts.dry_run);
         let mut importer = Importer::new(input, scan, backend, &delimiter, self.spec.label(), opts);
@@ -1016,7 +1063,15 @@ impl Session {
                 Step::Running => {}
                 Step::Meta { text, line } => {
                     view.take().map(ProgressView::finish);
+                    let guard = on_error == OnError::Continue && backend == Backend::Postgres && self.conn.in_transaction();
+                    if guard {
+                        let _ = self.rt.block_on(self.conn.query("SAVEPOINT quarry_command"));
+                    }
                     let (ok, next) = self.handle_input_checked(&text);
+                    if guard {
+                        let end = if ok { "RELEASE SAVEPOINT quarry_command" } else { "ROLLBACK TO SAVEPOINT quarry_command" };
+                        let _ = self.rt.block_on(self.conn.query(end));
+                    }
                     if let Flow::Quit = next {
                         flow = Flow::Quit;
                         break self.rt.block_on(importer.end_here(&mut self.conn));
@@ -1046,6 +1101,9 @@ impl Session {
             let at = f.location.as_deref().unwrap_or("");
             self.err(&format!("{} {at}  {code}  {}", crate::icons::get().error, f.message));
         }
+        for n in importer.notices() {
+            eprintln!("{}", self.palette.warning(&format!("{}: {}", n.severity, n.message)));
+        }
         if std::io::stderr().is_terminal() || errors > 0 || dry_run {
             eprintln!("{}", render_outcome(&outcome, terminal_width(), &self.palette));
         }
@@ -1057,6 +1115,36 @@ impl Session {
             self.refresh_catalog();
         }
         (self.errors.get() == before, flow)
+    }
+
+    /// One handle for the whole import: a second reader on a copy of the input writes each
+    /// statement to the query log as the importer reads it.
+    fn log_statements(&self, reader: Box<dyn BufRead + Send>, backend: Backend, delimiter: &str, from_line: Option<u64>) -> Box<dyn BufRead + Send> {
+        let path = self.config.log_path();
+        let _ = ensure_dir(&path);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let Ok(mut log) = opts.open(&path) else { return reader };
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let delimiter = delimiter.to_string();
+        std::thread::spawn(move || {
+            let chunks = ChunkReader { rx, buf: Vec::new(), pos: 0 };
+            let mut lines = std::io::BufWriter::new(&mut log);
+            for item in ScriptReader::new(chunks, backend, &delimiter) {
+                let Ok(Item::Sql { text, line, .. }) = item else { continue };
+                if from_line.is_some_and(|f| line < f) || crate::repl::editing::is_sensitive(&text) {
+                    continue;
+                }
+                let _ = writeln!(lines, "{}\t-\tscript\t{}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), text.replace('\n', " "));
+            }
+            let _ = lines.flush();
+        });
+        Box::new(LogTee { inner: reader, tx })
     }
 
     /// Prints the rows the script's statements returned since the last step, with the progress
@@ -1082,7 +1170,7 @@ impl Session {
 
     /// Splits and classifies a script file before it runs, with a spinner when that takes a while.
     /// `None` when Ctrl-C stopped it.
-    fn prescan(&self, path: &Path, backend: Backend, delimiter: &str) -> Option<std::io::Result<Prescan>> {
+    fn prescan(&self, path: &Path, name: &str, backend: Backend, delimiter: &str) -> Option<std::io::Result<Prescan>> {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (file, delim, halt) = (path.to_path_buf(), delimiter.to_string(), stop.clone());
@@ -1095,8 +1183,37 @@ impl Session {
             };
             let _ = tx.send(import_run::prescan(open, backend, &delim));
         });
-        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        let label = crate::icons::plain(&format!("Checking {name}…")).into_owned();
+        self.wait_cancellable(rx, &stop, &format!("Checking {name}…"), "checking the file stopped unexpectedly")
+    }
+
+    /// Copies stdin to a private temp file, so it can be checked first and run in one transaction
+    /// like a file. `None` when Ctrl-C stopped it.
+    fn spool_stdin(&self) -> Option<std::io::Result<SpoolFile>> {
+        let spool = match SpoolFile::create() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut file = match spool.file.try_clone() {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let halt = stop.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(copy_until(&mut std::io::stdin().lock(), &mut file, &halt));
+        });
+        self.wait_cancellable(rx, &stop, "Reading stdin…", "reading stdin stopped unexpectedly").map(|r| r.map(|()| spool))
+    }
+
+    fn wait_cancellable<T>(
+        &self,
+        rx: tokio::sync::oneshot::Receiver<std::io::Result<T>>,
+        stop: &AtomicBool,
+        label: &str,
+        lost: &'static str,
+    ) -> Option<std::io::Result<T>> {
+        let label = crate::icons::plain(label).into_owned();
         let palette = self.palette.clone();
         self.rt.block_on(async move {
             let ctrl_c = tokio::signal::ctrl_c();
@@ -1107,7 +1224,7 @@ impl Session {
             let mut spinner = None;
             loop {
                 tokio::select! {
-                    r = &mut rx => return Some(r.unwrap_or_else(|_| Err(std::io::Error::other("checking the file stopped unexpectedly")))),
+                    r = &mut rx => return Some(r.unwrap_or_else(|_| Err(std::io::Error::other(lost)))),
                     _ = &mut delay, if spinner.is_none() => spinner = Some(super::spinner::Spinner::start(label.clone(), palette.clone())),
                     _ = &mut ctrl_c => {
                         stop.store(true, Ordering::Relaxed);
@@ -1361,6 +1478,117 @@ impl Shown {
         if !self.stdout_closed {
             self.stdout_closed = write_stdout(text).is_err();
         }
+    }
+}
+
+/// stdin kept on disk while a script runs; the file goes away with this value.
+struct SpoolFile {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl SpoolFile {
+    fn create() -> std::io::Result<SpoolFile> {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("quarry-stdin-{}-{nanos}.sql", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        Ok(SpoolFile { file: opts.open(&path)?, path })
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn copy_until(from: &mut impl Read, to: &mut impl Write, stop: &AtomicBool) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 256 * 1024];
+    while !stop.load(Ordering::Relaxed) {
+        let n = match from.read(&mut buf) {
+            Ok(0) => return to.flush(),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        to.write_all(&buf[..n])?;
+    }
+    Err(std::io::Error::other("cancelled"))
+}
+
+/// Passes the script on to a second reader that logs each statement, so `log_queries` covers
+/// scripts without a hook inside the importer.
+struct LogTee {
+    inner: Box<dyn BufRead + Send>,
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl Read for LogTee {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = {
+            let avail = self.fill_buf()?;
+            let n = avail.len().min(out.len());
+            out[..n].copy_from_slice(&avail[..n]);
+            n
+        };
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for LogTee {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        if n > 0 {
+            if let Ok(buf) = self.inner.fill_buf() {
+                let _ = self.tx.send(buf[..n.min(buf.len())].to_vec());
+            }
+        }
+        self.inner.consume(n);
+    }
+}
+
+struct ChunkReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChunkReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = {
+            let avail = self.fill_buf()?;
+            let n = avail.len().min(out.len());
+            out[..n].copy_from_slice(&avail[..n]);
+            n
+        };
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for ChunkReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        while self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(chunk) => (self.buf, self.pos) = (chunk, 0),
+                Err(_) => return Ok(&[]),
+            }
+        }
+        Ok(&self.buf[self.pos..])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
     }
 }
 

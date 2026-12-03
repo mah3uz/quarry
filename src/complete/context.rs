@@ -367,11 +367,17 @@ fn special_command<'a>(
     }
     let cmd = &src[t0.start..cmd_end];
     let cmd_key = if t0.kind == TokenKind::Backslash { cmd.to_string() } else { cmd.to_ascii_lowercase() };
-    let Some(kind) = special_arg(&cmd_key) else {
-        return Some(None);
-    };
     let before = &src[cmd_end..cursor];
     let arg_start = before.rfind(char::is_whitespace).map_or(cmd_end, |i| cmd_end + i + 1);
+    let after_direction = || {
+        let prev = src[cmd_end..arg_start].split_whitespace().next_back();
+        prev.is_some_and(|w| w.eq_ignore_ascii_case("from") || w.eq_ignore_ascii_case("to"))
+    };
+    let kind = match special_arg(&cmd_key) {
+        Some(k) => k,
+        None if cmd_key == "\\copy" && after_direction() => Ctx::Files,
+        None => return Some(None),
+    };
     if kind == Ctx::Files {
         let word = Word { start: arg_start, prefix: src[arg_start..cursor].to_string(), ..Word::default() };
         let stmt = Stmt::new(src, &[], 0);
