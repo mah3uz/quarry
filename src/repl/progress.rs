@@ -241,7 +241,7 @@ fn meter(p: &Progress, rate: Option<f64>, width: usize, tick: usize, pal: &Palet
     let fields = if parts.is_empty() { 0 } else { 2 + layout_width(&parts) };
     let bar_width = width.saturating_sub(head + fields).min(MAX_BAR);
     if bar_width >= 3 {
-        s.append(bar(fraction, bar_width, tick, pal));
+        s.append(bar(fraction, bar_width, pal));
         s.push("  ", Style::new());
     }
     s.push(pct, Style::new().bold());
@@ -295,22 +295,18 @@ fn counts(p: &Progress, width: usize, tick: usize, pal: &Palette) -> Spans {
     s
 }
 
-/// `━━━━━╸━━━━`: a thin track, filled to the half cell, with a highlight drifting along the filled part.
-fn bar(fraction: f64, width: usize, tick: usize, pal: &Palette) -> Spans {
+/// `━━━━━╸━━━━`: a thin track, filled to the half cell.
+fn bar(fraction: f64, width: usize, pal: &Palette) -> Spans {
     let th = &pal.theme;
     let (full, half, empty) = match (icons::current(), pal.depth) {
-        (IconSet::Ascii, _) => ("#", "#", "-"),
+        (IconSet::Ascii, _) => ("#", "-", "-"),
         // without colour the filled and empty parts must differ by shape
         (_, ColorDepth::None) => ("█", "▌", "░"),
         _ => ("━", "╸", "━"),
     };
     let halves = (fraction * (width * 2) as f64).round() as usize;
     let (filled, partial) = (halves / 2, halves % 2 == 1);
-    let colors = shimmer(filled, tick, th.accent, th.accent2);
-    let mut s = Spans::default();
-    for color in colors.iter().take(filled) {
-        s.push(full, pal.fg(*color));
-    }
+    let mut s = Spans::one(full.repeat(filled), pal.fg(th.accent));
     if partial {
         s.push(half, pal.fg(th.accent));
     }
@@ -332,13 +328,12 @@ fn pair(measure: Measure, done: u64, total: u64, estimated: bool) -> Spans {
     Spans::one(text, Style::new())
 }
 
-/// How a transfer ended, without a trailing newline: one line on success, a short block otherwise.
-pub fn render_outcome(o: &Outcome, palette: &Palette) -> String {
+/// How a transfer ended, without a trailing newline. A success is one line; its counts move to
+/// the lines below when they would wrap at `width`.
+pub fn render_outcome(o: &Outcome, width: usize, palette: &Palette) -> String {
     let p = &o.progress;
     let th = &palette.theme;
     let ic = icons::get();
-    let dash = palette.muted(&icons::plain("—"));
-    let took = palette.muted(&format!("in {}", human_duration(o.elapsed)));
     match &o.result {
         OutcomeKind::Done { objects, transactions } => {
             let what = match p.kind {
@@ -346,21 +341,20 @@ pub fn render_outcome(o: &Outcome, palette: &Palette) -> String {
                 TransferKind::Export => format!("Exported {} to {}", p.source, p.target),
                 TransferKind::Dump => format!("Dumped {} to {}", p.source, p.target),
             };
+            let head = palette.success(&format!("{} {}", ic.ok, icons::plain(&what)));
             let mut facts: Vec<String> = objects.iter().cloned().collect();
             facts.extend(work(p));
             facts.extend(transactions.iter().cloned());
-            let mut facts = facts.join(&palette.muted(&icons::plain(" · ")));
             if p.errors > 0 {
-                facts.push_str(&palette.muted(&icons::plain(" · ")));
-                facts.push_str(&palette.warning(&format!("{} skipped", plural(p.errors, "error"))));
+                facts.push(palette.warning(&format!("{} skipped", plural(p.errors, "error"))));
             }
-            format!("{} {took} {dash} {facts}", palette.success(&format!("{} {}", ic.ok, icons::plain(&what))))
+            summary(head, palette.muted(&format!("in {}", human_duration(o.elapsed))), facts, width, palette)
         }
         OutcomeKind::Cancelled { state, resume_hint } => {
-            let head = format!("{} {} cancelled", ic.warning, noun(p.kind));
+            let head = palette.paint(palette.fg(th.warning).bold(), &format!("{} {} cancelled", ic.warning, noun(p.kind)));
             let after = palette.muted(&format!("after {}", human_duration(o.elapsed)));
-            let facts = work(p).join(&palette.muted(&icons::plain(" · ")));
-            let mut s = format!("{} {after} {dash} {facts}\n  {}", palette.paint(palette.fg(th.warning).bold(), &head), icons::plain(state));
+            let mut s = summary(head, after, work(p).to_vec(), width, palette);
+            s.push_str(&format!("\n  {}", icons::plain(state)));
             if let Some(h) = resume_hint {
                 s.push_str(&format!("\n  {}{}", palette.info("hint: "), icons::plain(h)));
             }
@@ -368,6 +362,29 @@ pub fn render_outcome(o: &Outcome, palette: &Palette) -> String {
         }
         OutcomeKind::Failed(f) => failure(p, f, palette),
     }
+}
+
+fn summary(head: String, took: String, facts: Vec<String>, width: usize, pal: &Palette) -> String {
+    let sep = pal.muted(&icons::plain(" · "));
+    let visible = |s: &str| crate::output::strip_ansi(s).width();
+    let line = format!("{head} {took} {} {}", pal.muted(&icons::plain("—")), facts.join(&sep));
+    if visible(&line) <= width {
+        return line;
+    }
+    let mut lines = vec![format!("{head} {took}")];
+    let mut current = String::new();
+    for fact in facts {
+        if !current.is_empty() && 2 + visible(&current) + visible(&sep) + visible(&fact) > width {
+            lines.push(format!("  {current}"));
+            current.clear();
+        }
+        if !current.is_empty() {
+            current.push_str(&sep);
+        }
+        current.push_str(&fact);
+    }
+    lines.push(format!("  {current}"));
+    lines.join("\n")
 }
 
 fn failure(p: &Progress, f: &Failure, pal: &Palette) -> String {
@@ -735,7 +752,7 @@ mod tests {
 
     fn outcome(progress: Progress, result: OutcomeKind) -> String {
         let o = Outcome { progress, elapsed: Duration::from_millis(7_200), result };
-        strip_ansi(&render_outcome(&o, &pal())).into_owned()
+        strip_ansi(&render_outcome(&o, usize::MAX, &pal())).into_owned()
     }
 
     #[test]
@@ -760,6 +777,15 @@ mod tests {
             outcome(d, dumped),
             format!("{ok} Dumped shop to shop.sql.zst in 7.20 s — 41 tables · 3 views · 1,204,331 rows · 40.0 MB")
         );
+    }
+
+    #[test]
+    fn a_summary_too_wide_for_the_terminal_breaks_before_the_counts_not_mid_word() {
+        let o = Outcome { progress: import(), elapsed: Duration::from_millis(7_200), result: OutcomeKind::Done { objects: None, transactions: Some("1 transaction".into()) } };
+        let out = strip_ansi(&render_outcome(&o, 60, &pal())).into_owned();
+        assert_eq!(out, format!("{} Imported shop.sql.gz in 7.20 s\n  1,204,331 rows · 3,812 statements · 1 transaction", icons::get().ok));
+        let out = strip_ansi(&render_outcome(&o, 40, &pal())).into_owned();
+        assert_eq!(out, format!("{} Imported shop.sql.gz in 7.20 s\n  1,204,331 rows · 3,812 statements\n  1 transaction", icons::get().ok));
     }
 
     #[test]
