@@ -474,3 +474,241 @@ async fn pg_dump_reloads_partitioned_and_inherited_tables() {
     q(&mut admin, &format!("DROP DATABASE {src} WITH (FORCE)")).await;
     q(&mut admin, &format!("DROP DATABASE {dst} WITH (FORCE)")).await;
 }
+
+/// Builds `source` in a fresh database, dumps it and loads the script with psql into another: (source,
+/// reloaded, script), or None when docker isn't available.
+async fn reload(admin: &mut Connection, name: &str, source: &[&str]) -> Option<(Connection, Connection, String)> {
+    let (src, dst) = (format!("quarry_test_pgdump_{name}_src"), format!("quarry_test_pgdump_{name}_dst"));
+    recreate(admin, &src).await;
+    recreate(admin, &dst).await;
+    let mut s = connect(&src).await;
+    for sql in source {
+        q(&mut s, sql).await;
+    }
+    let (path, script, _, _) = dump_to_file(&src, &DumpOptions::default(), &format!("quarry_test_pgdump_{name}")).await;
+    let loaded = load_with_psql(&path, &dst);
+    let _ = std::fs::remove_file(&path);
+    if !loaded {
+        return None;
+    }
+    Some((s, connect(&dst).await, script))
+}
+
+async fn drop_pair(admin: &mut Connection, name: &str) {
+    for side in ["src", "dst"] {
+        q(admin, &format!("DROP DATABASE IF EXISTS quarry_test_pgdump_{name}_{side} WITH (FORCE)")).await;
+    }
+}
+
+async fn assert_same_answers(src: &mut Connection, dst: &mut Connection, queries: &[&str]) {
+    for sql in queries {
+        assert_eq!(one(dst, sql).await, one(src, sql).await, "{sql}");
+    }
+}
+
+/// From Postgres 18 a NOT NULL can be NOT VALID (existing NULLs stay) or NO INHERIT (children may hold NULLs):
+/// written as a plain NOT NULL, the reload rejects those rows and loses the whole table.
+#[tokio::test]
+async fn pg_dump_keeps_not_valid_and_no_inherit_not_null_constraints() {
+    let Some(mut admin) = admin_or_skip().await else { return };
+    if one(&mut admin, "SELECT current_setting('server_version_num')::int >= 180000").await != "true" {
+        eprintln!("SKIP: NOT NULL constraints are catalogued from Postgres 18");
+        return;
+    }
+    let source = [
+        "CREATE TABLE public.nn (id integer, v text)",
+        "INSERT INTO public.nn VALUES (1, NULL), (2, 'x')",
+        "ALTER TABLE public.nn ADD CONSTRAINT v_nn NOT NULL v NOT VALID",
+        "CREATE TABLE public.p (a integer NOT NULL NO INHERIT, b integer)",
+        "CREATE TABLE public.c () INHERITS (public.p)",
+        "INSERT INTO public.p VALUES (1, 2)",
+        "INSERT INTO public.c VALUES (NULL, 1)",
+    ];
+    let Some((mut s, mut d, _)) = reload(&mut admin, "notnull", &source).await else { return };
+    assert_same(&mut s, &mut d, &["public.nn", "ONLY public.p", "public.c"]).await;
+    let constraints = "SELECT string_agg(conrelid::regclass || ' ' || conname || ' ' || convalidated || ' ' || connoinherit
+         || ' ' || conislocal, ',' ORDER BY conrelid::regclass::text, conname)
+         FROM pg_constraint WHERE contype = 'n' AND connamespace = 'public'::regnamespace";
+    assert_same_answers(&mut s, &mut d, &[constraints]).await;
+    assert!(d.query("INSERT INTO public.nn VALUES (3, NULL)").await.is_err(), "a NOT VALID NOT NULL still holds for new rows");
+    assert!(d.query("INSERT INTO public.c VALUES (NULL, 3)").await.is_ok(), "a NO INHERIT NOT NULL stays off the child");
+    drop((s, d));
+    drop_pair(&mut admin, "notnull").await;
+}
+
+/// A view may select columns that only its GROUP BY of a primary key makes legal; the key has to exist before it.
+#[tokio::test]
+async fn pg_dump_creates_a_key_before_a_view_that_groups_by_it() {
+    let Some(mut admin) = admin_or_skip().await else { return };
+    let source = [
+        "CREATE TABLE public.cust (id integer PRIMARY KEY, name text)",
+        "CREATE TABLE public.ord (id integer, cust_id integer, total numeric)",
+        "CREATE VIEW public.cust_totals AS
+           SELECT c.id, c.name, sum(o.total) AS total FROM public.cust c JOIN public.ord o ON o.cust_id = c.id GROUP BY c.id",
+        "CREATE VIEW public.top_cust AS SELECT name FROM public.cust_totals WHERE total > 10",
+        "INSERT INTO public.cust VALUES (1, 'a'), (2, 'b')",
+        "INSERT INTO public.ord VALUES (1, 1, 5), (2, 1, 7.5), (3, 2, 1)",
+    ];
+    let Some((mut s, mut d, script)) = reload(&mut admin, "pkview", &source).await else { return };
+    assert_eq!(script.matches("ADD CONSTRAINT cust_pkey").count(), 1, "the key is written once");
+    assert_same(&mut s, &mut d, &["public.cust", "public.ord", "public.cust_totals", "public.top_cust"]).await;
+    assert!(d.query("INSERT INTO public.cust VALUES (1, 'dup')").await.is_err(), "the key holds");
+    drop((s, d));
+    drop_pair(&mut admin, "pkview").await;
+}
+
+/// A default or CHECK calling a function that reads the table itself is a dependency cycle; the dump splits the
+/// default and the CHECK out of CREATE TABLE and adds them after the function, as pg_dump does.
+#[tokio::test]
+async fn pg_dump_breaks_a_cycle_through_a_default_or_check() {
+    let Some(mut admin) = admin_or_skip().await else { return };
+    let source = [
+        "CREATE TABLE public.cyc (id integer, note text)",
+        "CREATE FUNCTION public.nextid() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT coalesce(max(id), 0) + 1 FROM public.cyc; END",
+        "ALTER TABLE public.cyc ALTER id SET DEFAULT public.nextid()",
+        "INSERT INTO public.cyc (note) VALUES ('a')",
+        "INSERT INTO public.cyc (note) VALUES ('b')",
+        "CREATE TABLE public.capped (n integer)",
+        "CREATE FUNCTION public.small(integer) RETURNS boolean LANGUAGE sql
+         BEGIN ATOMIC SELECT $1 < 1000 OR NOT EXISTS (SELECT 1 FROM public.capped); END",
+        "ALTER TABLE public.capped ADD CONSTRAINT capped_small CHECK (public.small(n))",
+        "COMMENT ON CONSTRAINT capped_small ON public.capped IS 'kept'",
+        "INSERT INTO public.capped VALUES (5)",
+    ];
+    let Some((mut s, mut d, script)) = reload(&mut admin, "cycle", &source).await else { return };
+    assert!(script.contains("ALTER TABLE ONLY public.cyc ALTER COLUMN id SET DEFAULT public.nextid();"), "{script}");
+    assert_same(&mut s, &mut d, &["public.cyc", "public.capped"]).await;
+    assert_eq!(one(&mut d, "INSERT INTO public.cyc (note) VALUES ('c') RETURNING id").await, "3", "the default is back");
+    assert!(d.query("INSERT INTO public.capped VALUES (5000)").await.is_err(), "the check is back");
+    let comment = "SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint WHERE conname = 'capped_small'";
+    assert_same_answers(&mut s, &mut d, &[comment]).await;
+    drop((s, d));
+    drop_pair(&mut admin, "cycle").await;
+}
+
+/// Properties a plain CREATE leaves at their defaults: storage parameters, replica identity, comments on
+/// sub-objects, a partition's own trigger state and per-column settings. A reloaded copy that lost them behaves
+/// differently (a disabled trigger fires again; logical replication sends less).
+#[tokio::test]
+async fn pg_dump_keeps_table_properties_and_reports_unreadable_schemas() {
+    let Some(mut admin) = admin_or_skip().await else { return };
+    let source = [
+        "CREATE TABLE public.ff (id integer PRIMARY KEY, body text, t text)
+           WITH (fillfactor = 50, autovacuum_enabled = false, toast.autovacuum_enabled = false)",
+        "ALTER TABLE public.ff REPLICA IDENTITY FULL",
+        "ALTER TABLE public.ff ALTER body SET STATISTICS 500",
+        "ALTER TABLE public.ff ALTER body SET STORAGE MAIN",
+        "ALTER TABLE public.ff ALTER t SET COMPRESSION pglz",
+        "CREATE INDEX ff_t ON public.ff (t)",
+        "COMMENT ON INDEX public.ff_t IS 'index'",
+        "ALTER TABLE public.ff ADD CONSTRAINT ff_body CHECK (body <> '')",
+        "COMMENT ON CONSTRAINT ff_body ON public.ff IS 'check'",
+        "COMMENT ON CONSTRAINT ff_pkey ON public.ff IS 'key'",
+        "CREATE FUNCTION public.trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id + 1000; RETURN NEW; END $$",
+        "CREATE TRIGGER ff_t BEFORE INSERT ON public.ff FOR EACH ROW EXECUTE FUNCTION public.trg()",
+        "COMMENT ON TRIGGER ff_t ON public.ff IS 'trigger'",
+        "CREATE POLICY ff_p ON public.ff USING (true)",
+        "COMMENT ON POLICY ff_p ON public.ff IS 'policy'",
+        "CREATE RULE ff_r AS ON DELETE TO public.ff WHERE false DO INSTEAD NOTHING",
+        "COMMENT ON RULE ff_r ON public.ff IS 'rule'",
+        "CREATE TABLE public.ri (k integer NOT NULL, v text)",
+        "CREATE UNIQUE INDEX ri_k ON public.ri (k)",
+        "ALTER TABLE public.ri REPLICA IDENTITY USING INDEX ri_k",
+        "CREATE TABLE public.ev (id integer, at integer) PARTITION BY RANGE (at)",
+        "CREATE TABLE public.ev_low PARTITION OF public.ev FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE public.ev_def PARTITION OF public.ev DEFAULT",
+        "CREATE TRIGGER ev_t BEFORE INSERT ON public.ev FOR EACH ROW EXECUTE FUNCTION public.trg()",
+        "ALTER TABLE public.ev_def DISABLE TRIGGER ev_t",
+        "CREATE TRIGGER ev_u BEFORE UPDATE ON public.ev FOR EACH ROW EXECUTE FUNCTION public.trg()",
+        "ALTER TABLE public.ev DISABLE TRIGGER ev_u",
+        "ALTER TABLE public.ev_low ENABLE TRIGGER ev_u",
+        "INSERT INTO public.ff VALUES (1, 'x', 'y')",
+        "INSERT INTO public.ev VALUES (1, 5), (2, 50)",
+        "CREATE SCHEMA hidden",
+        "CREATE TABLE hidden.h (x integer)",
+    ];
+    let Some((mut s, mut d, _)) = reload(&mut admin, "props", &source).await else { return };
+    assert_same(&mut s, &mut d, &["public.ff", "public.ev_low", "public.ev_def"]).await;
+    let properties = [
+        "SELECT string_agg(relname || ' ' || coalesce(array_to_string(reloptions, ','), '-') || ' ' || relreplident::text, ';' ORDER BY relname)
+         FROM pg_class WHERE relname IN ('ff', 'ri', 'ev', 'ev_low')",
+        "SELECT array_to_string(t.reloptions, ',') FROM pg_class c JOIN pg_class t ON t.oid = c.reltoastrelid
+         WHERE c.oid = 'public.ff'::regclass",
+        "SELECT string_agg(description, ',' ORDER BY description) FROM pg_description WHERE objoid >= 16384",
+        "SELECT string_agg(tgrelid::regclass || ' ' || tgname || ' ' || tgenabled::text, ',' ORDER BY tgrelid::regclass::text, tgname)
+         FROM pg_trigger WHERE NOT tgisinternal",
+        "SELECT string_agg(attname || ' ' || coalesce(attstattarget::text, '-') || ' ' || attstorage::text || ' ' || attcompression::text, ','
+         ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'public.ff'::regclass AND attnum > 0",
+    ];
+    assert_same_answers(&mut s, &mut d, &properties).await;
+    assert_eq!(one(&mut d, "INSERT INTO public.ev VALUES (3, 60) RETURNING id").await, "3", "the partition's trigger stays off");
+    drop((s, d));
+
+    let (src, role) = ("quarry_test_pgdump_props_src", "quarry_test_pgdump_reader");
+    q(&mut admin, &format!("DROP ROLE IF EXISTS {role}")).await;
+    q(&mut admin, &format!("CREATE ROLE {role} LOGIN")).await;
+    let mut s = connect(src).await;
+    q(&mut s, &format!("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role}")).await;
+    drop(s);
+    let mut reader = spec(src);
+    reader.user = Some(role.into());
+    let mut out = Vec::new();
+    let schema = DumpOptions { schema_only: true, ..DumpOptions::default() };
+    let result = dump(&reader, &mut out, &schema, &mut |_: &str, _: u64| {}).await;
+    drop_pair(&mut admin, "props").await;
+    q(&mut admin, &format!("DROP ROLE {role}")).await;
+    result.expect("a role without USAGE on a schema can dump the rest");
+    let script = String::from_utf8(out).unwrap();
+    let header: Vec<&str> = script.lines().take_while(|l| l.starts_with("-- ")).collect();
+    assert!(header.contains(&"-- Skipped: schemas hidden (no USAGE privilege)"), "{header:?}");
+}
+
+/// TRUNCATE isn't MVCC-safe: committed between the dump's snapshot and its LOCK TABLE, the table would be
+/// dumped empty. And a dump queued behind an exclusive lock gives up rather than wait forever.
+#[tokio::test]
+async fn pg_dump_detects_a_truncate_before_its_lock_and_does_not_wait_forever() {
+    let Some(mut admin) = admin_or_skip().await else { return };
+    let src = "quarry_test_pgdump_lock_src";
+    recreate(&mut admin, src).await;
+    let mut b = connect(src).await;
+    q(&mut b, "CREATE TABLE public.t (id integer)").await;
+    q(&mut b, "INSERT INTO public.t VALUES (1), (2), (3)").await;
+    let oid = one(&mut b, "SELECT 'public.t'::regclass::oid").await;
+    let waiting = format!(
+        "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = {oid}
+           AND database = (SELECT oid FROM pg_database WHERE datname = '{src}')"
+    );
+
+    q(&mut b, "BEGIN").await;
+    q(&mut b, "TRUNCATE public.t").await;
+    let (source, opts, mut out, mut progress) = (spec(src), DumpOptions::default(), Vec::new(), |_: &str, _: u64| {});
+    let dumping = dump(&source, &mut out, &opts, &mut progress);
+    let commit = async {
+        while one(&mut admin, &waiting).await == "0" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        q(&mut b, "COMMIT").await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(dumping, commit) })
+        .await
+        .expect("the dump finishes once the TRUNCATE commits");
+    let err = result.expect_err("a table truncated after the snapshot must fail the dump, not dump empty");
+    assert!(err.message.contains("public.t was truncated or rewritten"), "{}", err.message);
+
+    q(&mut b, "BEGIN").await;
+    q(&mut b, "LOCK TABLE public.t IN ACCESS EXCLUSIVE MODE").await;
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        dump(&spec(src), &mut Vec::new(), &DumpOptions::default(), &mut |_: &str, _: u64| {}),
+    )
+    .await
+    .expect("the dump gives up on the lock instead of waiting forever");
+    let err = result.expect_err("the lock is held");
+    assert!(err.message.contains("conflicting lock"), "{}", err.message);
+    assert!(started.elapsed() >= Duration::from_secs(9), "it waits the lock timeout first");
+    q(&mut b, "ROLLBACK").await;
+
+    drop(b);
+    q(&mut admin, &format!("DROP DATABASE {src} WITH (FORCE)")).await;
+}
