@@ -586,7 +586,8 @@ impl Importer {
 
     /// Before `--from-line`: the session setup a dump starts with runs again, everything else is skipped.
     async fn replay(&mut self, conn: &mut Connection, text: String, raw: Option<Vec<u8>>, line: u64) -> Option<Outcome> {
-        if self.opts.dry_run || !Shape::of(&text, self.backend).setup {
+        let shape = Shape::of(&text, self.backend);
+        if self.opts.dry_run || !shape.setup {
             return None;
         }
         let started = Instant::now();
@@ -597,7 +598,7 @@ impl Importer {
         if let Err(e) = res {
             return self.failed(conn, line, &text, e, false).await;
         }
-        self.replayed.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
+        self.replayed.push(shape.head.split_whitespace().collect::<Vec<_>>().join(" "));
         None
     }
 
