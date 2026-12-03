@@ -1053,3 +1053,21 @@ fn import_flags_complete_and_contradicting_ones_are_refused() {
     let o = quarry(&[":memory:", "--dry-run", "-e", "select 1"], None);
     assert!(!o.status.success() && stderr(&o).contains("apply to a script"), "a flag that would do nothing is an error: {}", stderr(&o));
 }
+
+#[test]
+fn an_included_script_that_commits_is_not_reported_as_nothing_changed() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    let db = server_db(&url, "quarry_test_cli_nested_commit");
+    let dir = test_dir("nested-commit");
+    let inner = dir.join("inner.sql");
+    std::fs::write(&inner, "BEGIN;\nINSERT INTO nest VALUES (2);\nCOMMIT;\n").unwrap();
+    let outer = dir.join("outer.sql");
+    let script = format!("CREATE TABLE nest (a int);\nINSERT INTO nest VALUES (1);\n\\i {}\nINSERT INTO nope VALUES (3);\n", inner.display());
+    std::fs::write(&outer, script).unwrap();
+    let o = quarry(&[&db, "-f", outer.to_str().unwrap()], None);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("2 statements before line 4 committed."), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("nothing changed"), "{}", stderr(&o));
+    let o = quarry(&[&db, "-e", "select string_agg(a::text, ',' order by a) as v from nest"], None);
+    assert_eq!(stdout(&o), "v\n1,2\n");
+}
