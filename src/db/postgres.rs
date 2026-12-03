@@ -2,13 +2,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 
-use futures_util::{FutureExt, StreamExt};
+use bytes::Bytes;
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Map, Value as Json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_postgres::error::ErrorPosition;
 use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::{AsyncMessage, CancelToken, Client, NoTls, SimpleQueryMessage, SimpleQueryStream};
+use tokio_postgres::{
+    AsyncMessage, CancelToken, Client, CopyInSink, CopyOutStream, NoTls, SimpleQueryMessage, SimpleQueryStream,
+};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::*;
@@ -31,6 +35,7 @@ pub struct PgConn {
     tls: PgTls,
     notices: mpsc::UnboundedReceiver<Notice>,
     in_tx: bool,
+    conn_task: JoinHandle<()>,
 }
 
 #[derive(Clone)]
@@ -118,7 +123,10 @@ fn notice(n: &tokio_postgres::error::DbError) -> Notice {
     Notice { severity: n.severity().to_string(), message }
 }
 
-fn spawn_connection<S, T>(mut conn: tokio_postgres::Connection<S, T>, notices: mpsc::UnboundedSender<Notice>)
+fn spawn_connection<S, T>(
+    mut conn: tokio_postgres::Connection<S, T>,
+    notices: mpsc::UnboundedSender<Notice>,
+) -> JoinHandle<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -134,7 +142,7 @@ where
                 Err(_) => break,
             }
         }
-    });
+    })
 }
 
 /// libpq accepts either the socket directory or the full `.s.PGSQL.<port>` path.
@@ -244,8 +252,12 @@ fn command_tag(sql: &str, count: u64) -> (String, Option<u64>) {
 
 /// `COPY … FROM STDIN` would leave the server waiting for data the simple-query stream can't send.
 fn is_copy_from_stdin(sql: &str) -> bool {
+    is_copy_via(sql, "stdin")
+}
+
+fn is_copy_via(sql: &str, stream: &str) -> bool {
     let mut words = tokenize(sql, B).into_iter().filter(|t| t.is_word()).map(|t| t.text(sql));
-    words.next().is_some_and(|w| w.eq_ignore_ascii_case("copy")) && words.any(|w| w.eq_ignore_ascii_case("stdin"))
+    words.next().is_some_and(|w| w.eq_ignore_ascii_case("copy")) && words.any(|w| w.eq_ignore_ascii_case(stream))
 }
 
 fn is_single_statement(sql: &str) -> bool {
@@ -392,16 +404,14 @@ impl PgConn {
             }
         };
         let (notice_tx, notices) = mpsc::unbounded_channel();
-        let client = match &tls {
+        let (client, conn_task) = match &tls {
             PgTls::Plain => {
                 let (client, conn) = cfg.connect(NoTls).await.map_err(connect_err)?;
-                spawn_connection(conn, notice_tx);
-                client
+                (client, spawn_connection(conn, notice_tx))
             }
             PgTls::Rustls(t) => {
                 let (client, conn) = cfg.connect(t.clone()).await.map_err(connect_err)?;
-                spawn_connection(conn, notice_tx);
-                client
+                (client, spawn_connection(conn, notice_tx))
             }
         };
 
@@ -433,7 +443,7 @@ impl PgConn {
         for cmd in &spec.init_commands {
             client.batch_execute(cmd).await.map_err(pg_err)?;
         }
-        Ok(PgConn { client, spec: Box::new(spec.clone()), info, tls, notices, in_tx: false })
+        Ok(PgConn { client, spec: Box::new(spec.clone()), info, tls, notices, in_tx: false, conn_task })
     }
 
     pub fn info(&self) -> &ServerInfo {
@@ -452,10 +462,50 @@ impl PgConn {
             TxEffect::End => self.in_tx = false,
             _ => {}
         }
+        self.settle(res)
+    }
+
+    /// A lost connection takes its transaction with it.
+    fn settle<T>(&mut self, res: DbResult<T>) -> DbResult<T> {
         if res.as_ref().is_err_and(|e| e.kind == ErrorKind::Connection) || self.client.is_closed() {
             self.in_tx = false;
         }
         res
+    }
+
+    /// Starts a `COPY … FROM STDIN`; the connection is busy until the copy is finished or dropped.
+    pub async fn copy_in(&mut self, sql: &str) -> DbResult<PgCopyIn<'_>> {
+        if !is_copy_from_stdin(sql) {
+            return Err(DbError::other("copy_in needs a COPY … FROM STDIN statement"));
+        }
+        let res = self.client.prepare(sql).await.map_err(pg_err);
+        let statement = self.settle(res)?;
+        match self.client.copy_in(&statement).await {
+            Ok(sink) => Ok(PgCopyIn { conn: self, sink: Box::pin(sink) }),
+            Err(e) => {
+                // tokio-postgres follows a COPY that fails at Execute with CopyFail and a second Sync whose
+                // ReadyForQuery would pass as the reply to the next request, so the session can't continue.
+                self.conn_task.abort();
+                if !self.conn_task.is_finished() {
+                    let _ = (&mut self.conn_task).await;
+                }
+                self.in_tx = false;
+                let mut e = pg_err(e);
+                e.kind = ErrorKind::Connection;
+                e.message.push_str("\nThe connection was closed: COPY failed to start.");
+                Err(e)
+            }
+        }
+    }
+
+    /// Starts a `COPY … TO STDOUT`; the connection is busy until the data is read or the copy dropped.
+    pub async fn copy_out(&mut self, sql: &str) -> DbResult<PgCopyOut<'_>> {
+        if !is_copy_via(sql, "stdout") {
+            return Err(DbError::other("copy_out needs a COPY … TO STDOUT statement"));
+        }
+        let res = self.client.copy_out(sql).await.map_err(pg_err);
+        let stream = self.settle(res)?;
+        Ok(PgCopyOut { conn: self, stream: Some(Box::pin(stream)) })
     }
 
     async fn forward_notices(&mut self, tx: &mpsc::Sender<ExecEvent>) {
@@ -483,7 +533,7 @@ impl PgConn {
 
     async fn run(&mut self, sql: &str, tx: &mpsc::Sender<ExecEvent>) -> DbResult<()> {
         if is_copy_from_stdin(sql) {
-            return Err(DbError::query("COPY ... FROM STDIN is not supported here; use \\copy instead"));
+            return Err(DbError::query("COPY … FROM STDIN needs its data: run it from a script with \\i, or use \\copy"));
         }
         let types = if classify::returns_rows(sql, B) && is_single_statement(sql) {
             self.describe(sql).await?
@@ -1238,6 +1288,45 @@ impl PgConn {
     }
 }
 
+/// Dropping it without `finish` aborts the copy: the server gets CopyFail and keeps none of the rows.
+pub struct PgCopyIn<'a> {
+    conn: &'a mut PgConn,
+    sink: Pin<Box<CopyInSink<Bytes>>>,
+}
+
+impl PgCopyIn<'_> {
+    /// Errors in the data only surface at `finish`; the server discards what follows them.
+    pub async fn send(&mut self, data: Bytes) -> DbResult<()> {
+        let res = self.sink.feed(data).await.map_err(pg_err);
+        self.conn.settle(res)
+    }
+
+    /// Rows copied.
+    pub async fn finish(mut self) -> DbResult<u64> {
+        let res = self.sink.as_mut().finish().await.map_err(pg_err);
+        self.conn.settle(res)
+    }
+
+    pub async fn abort(self) {}
+}
+
+pub struct PgCopyOut<'a> {
+    conn: &'a mut PgConn,
+    stream: Option<Pin<Box<CopyOutStream>>>,
+}
+
+impl PgCopyOut<'_> {
+    /// One CopyData message (a row, or the CSV header); `None` once the copy is done or has failed.
+    pub async fn next(&mut self) -> Option<DbResult<Bytes>> {
+        let item = self.stream.as_mut()?.next().await;
+        // The stream isn't fused: polled again it would read the request's trailing messages as errors.
+        if !matches!(item, Some(Ok(_))) {
+            self.stream = None;
+        }
+        Some(self.conn.settle(item?.map_err(pg_err)))
+    }
+}
+
 const LABEL_KEYS: &[&str] = &[
     "Node Type",
     "Plans",
@@ -1344,6 +1433,8 @@ mod tests {
         assert!(is_copy_from_stdin("copy t (a, b) from stdin with (format csv)"));
         assert!(!is_copy_from_stdin("copy t to stdout"));
         assert!(!is_copy_from_stdin("select 'stdin'"));
+        assert!(is_copy_via("copy (select 1) to stdout with (format csv)", "stdout"));
+        assert!(!is_copy_via("delete from stdout", "stdout"));
     }
 
     #[test]
