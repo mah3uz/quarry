@@ -232,7 +232,8 @@ impl<'a> Lexer<'a> {
                     return (TokenKind::Operator, false);
                 }
                 let start = self.pos;
-                while is_op_char(self.peek(0)) {
+                // Backticks belong to Postgres operator names but open a quoted identifier elsewhere.
+                while is_op_char(self.peek(0)) && (pg || self.peek(0) != b'`') {
                     let comment_start = (self.peek(0) == b'-' && self.peek(1) == b'-')
                         || (self.peek(0) == b'/' && self.peek(1) == b'*');
                     if comment_start && self.pos > start {
@@ -467,6 +468,16 @@ mod tests {
         assert_eq!(k[1], (TokenKind::ConditionalComment, "/*M!100100 SET x=1 */"));
         assert_eq!(k[2].0, TokenKind::BlockComment);
         assert_eq!(kinds("/*! x */", Backend::Postgres)[0].0, TokenKind::BlockComment);
+    }
+
+    #[test]
+    fn backtick_after_an_operator_opens_a_quoted_identifier_on_mysql() {
+        let k = kinds("CREATE DEFINER=`root`@`localhost` PROCEDURE p()", Backend::MySql);
+        assert_eq!(k[2], (TokenKind::Operator, "="));
+        assert_eq!(k[3], (TokenKind::QuotedIdent, "`root`"));
+        assert_eq!(k[4], (TokenKind::Variable, "@`localhost`"));
+        assert_eq!(k[5], (TokenKind::Keyword, "PROCEDURE"));
+        assert!(!tokenize("CREATE DEFINER=`root`@`localhost` PROCEDURE p()", Backend::MySql).iter().any(|t| t.unterminated));
     }
 
     #[test]

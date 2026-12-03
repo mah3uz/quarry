@@ -40,7 +40,7 @@ impl MyCancel {
     }
 }
 
-fn my_err(e: mysql_async::Error) -> DbError {
+pub(crate) fn my_err(e: mysql_async::Error) -> DbError {
     use mysql_async::{DriverError, Error};
     match e {
         Error::Server(s) => {
@@ -416,6 +416,10 @@ impl MyConn {
 
     pub fn info(&self) -> &ServerInfo {
         &self.info
+    }
+
+    pub(crate) fn raw(&mut self) -> &mut Conn {
+        &mut self.conn
     }
 
     fn canceller(&self) -> MyCancel {

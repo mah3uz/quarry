@@ -130,6 +130,8 @@ fn terminator_at(
 struct RoutineState {
     /// Number of significant tokens seen in this statement.
     seen: usize,
+    /// Token index where this statement starts.
+    start: usize,
     in_routine: bool,
     depth: usize,
 }
@@ -137,12 +139,15 @@ struct RoutineState {
 impl RoutineState {
     fn observe(&mut self, i: usize, tokens: &[Token], words: &[Option<String>], backend: Backend) {
         self.seen += 1;
+        if self.seen == 1 {
+            self.start = i;
+        }
         let Some(w) = words[i].as_deref() else {
             return;
         };
         if !self.in_routine {
             if self.seen <= 12 && matches!(w, "TRIGGER" | "FUNCTION" | "PROCEDURE" | "EVENT") {
-                self.in_routine = first_word(words, i) == Some("CREATE");
+                self.in_routine = first_word(&words[self.start..i]) == Some("CREATE");
             }
             return;
         }
@@ -172,8 +177,8 @@ impl RoutineState {
     }
 }
 
-fn first_word(words: &[Option<String>], upto: usize) -> Option<&str> {
-    words[..upto].iter().flatten().next().map(String::as_str)
+fn first_word(words: &[Option<String>]) -> Option<&str> {
+    words.iter().flatten().next().map(String::as_str)
 }
 
 fn next_word<'a>(tokens: &[Token], words: &'a [Option<String>], i: usize) -> Option<&'a str> {
@@ -220,6 +225,14 @@ mod tests {
                 "select 1"
             ]
         );
+    }
+
+    #[test]
+    fn routines_after_other_statements_keep_their_bodies() {
+        let src = "select 1;\nCREATE TRIGGER t AFTER UPDATE ON c BEGIN UPDATE c SET n = n + 1 WHERE id = NEW.id; END;\nselect 2;";
+        let v = texts(src, Backend::Sqlite);
+        assert_eq!(v.len(), 3, "{v:?}");
+        assert!(v[1].ends_with("END"), "{}", v[1]);
     }
 
     #[test]

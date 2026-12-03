@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use quarry::conn::{ConnSpec, SslMode};
 use quarry::db::*;
 use tokio::sync::mpsc;
@@ -38,6 +39,14 @@ fn driver_futures_are_send(c: &mut Connection, tx: &mpsc::Sender<ExecEvent>) {
     send(c.change_database(""));
     send(c.activity());
     send(c.cancel_handle().cancel());
+    send(async {
+        let pg = c.postgres_mut().unwrap();
+        let mut copy = pg.copy_in("").await.unwrap();
+        copy.send(Bytes::new()).await.unwrap();
+        copy.finish().await.unwrap();
+        pg.copy_in("").await.unwrap().abort().await;
+        pg.copy_out("").await.unwrap().next().await
+    });
 }
 
 async fn q(conn: &mut Connection, sql: &str) -> ResultSet {
@@ -328,6 +337,192 @@ async fn pg_tracks_transactions_and_reports_real_errors_inside_them() {
     assert!(c.in_transaction(), "a failed statement leaves the transaction open (aborted)");
     q(&mut c, "ROLLBACK").await;
     assert!(!c.in_transaction());
+    db.drop(c).await;
+}
+
+async fn copy_all(conn: &mut Connection, sql: &str) -> Vec<Bytes> {
+    let mut out = conn.postgres_mut().unwrap().copy_out(sql).await.unwrap();
+    let mut chunks = Vec::new();
+    while let Some(chunk) = out.next().await {
+        chunks.push(chunk.unwrap());
+    }
+    assert!(out.next().await.is_none(), "a finished copy stays finished");
+    chunks
+}
+
+#[tokio::test]
+async fn pg_copy_in_lands_text_format_data_exactly() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_copy_in").await else { return };
+    q(&mut c, "CREATE TABLE t (id int, a text, b text)").await;
+    let data = concat!(
+        "1\thello world\t\\N\n",
+        "2\tback\\\\slash\ttab\\there\n",
+        "3\tsemi; DROP TABLE t;\tnew\\nline\n",
+        "4\t\t\\N\n",
+    );
+    let mut copy = c.postgres_mut().unwrap().copy_in("COPY t (id, a, b) FROM STDIN").await.unwrap();
+    // Boundaries fall mid-line and mid-escape: the data is a byte stream, not a list of rows.
+    for chunk in data.as_bytes().chunks(5) {
+        copy.send(Bytes::copy_from_slice(chunk)).await.unwrap();
+    }
+    assert_eq!(copy.finish().await.unwrap(), 4);
+    let text = |s: &str| Value::Text(s.into());
+    assert_eq!(
+        q(&mut c, "SELECT id, a, b FROM t ORDER BY id").await.rows,
+        vec![
+            vec![Value::Int(1), text("hello world"), Value::Null],
+            vec![Value::Int(2), text("back\\slash"), text("tab\there")],
+            vec![Value::Int(3), text("semi; DROP TABLE t;"), text("new\nline")],
+            // an empty field is an empty string; only \N is NULL
+            vec![Value::Int(4), text(""), Value::Null],
+        ]
+    );
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_copy_in_bad_data_fails_with_the_line_and_leaves_tx_state_right() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_copy_bad").await else { return };
+    q(&mut c, "CREATE TABLE n (v int)").await;
+    async fn bad(c: &mut Connection) -> DbError {
+        let mut copy = c.postgres_mut().unwrap().copy_in("COPY n FROM STDIN").await.unwrap();
+        copy.send(Bytes::from_static(b"1\n2\nnope\n4\n")).await.unwrap();
+        copy.finish().await.unwrap_err()
+    }
+
+    let e = bad(&mut c).await;
+    assert_eq!((e.kind, e.code.as_deref()), (ErrorKind::Query, Some("22P02")), "{e:?}");
+    assert!(e.message.contains("nope") && e.message.contains("line 3"), "{}", e.message);
+    assert!(!c.in_transaction());
+    assert_eq!(scalar(&mut c, "SELECT count(*) FROM n").await, Value::Int(0), "a failed copy keeps no rows");
+
+    q(&mut c, "BEGIN").await;
+    q(&mut c, "INSERT INTO n VALUES (9)").await;
+    bad(&mut c).await;
+    assert!(c.in_transaction(), "the failed copy leaves the transaction open (aborted)");
+    assert_eq!(c.query("SELECT 1").await.unwrap_err().code.as_deref(), Some("25P02"));
+    let e = c.postgres_mut().unwrap().copy_in("COPY n FROM STDIN").await.err().unwrap();
+    assert_eq!((e.kind, e.code.as_deref()), (ErrorKind::Query, Some("25P02")), "refused like any statement: {e:?}");
+    assert!(c.in_transaction());
+    q(&mut c, "ROLLBACK").await;
+    assert!(!c.in_transaction());
+    assert_eq!(scalar(&mut c, "SELECT count(*) FROM n").await, Value::Int(0));
+    db.drop(c).await;
+}
+
+/// tokio-postgres can't keep the session in step after a COPY fails at Execute; the next statement
+/// must then fail as a lost connection, never take a stray reply as its own.
+#[tokio::test]
+async fn pg_copy_in_that_fails_to_start_closes_the_connection_loudly() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_copy_start").await else { return };
+    q(&mut c, "CREATE TABLE n (v int)").await;
+    q(&mut c, "BEGIN").await;
+    q(&mut c, "INSERT INTO n VALUES (1)").await;
+    let e = c.postgres_mut().unwrap().copy_in("COPY missing FROM STDIN").await.err().unwrap();
+    assert_eq!((e.kind, e.code.as_deref()), (ErrorKind::Connection, Some("42P01")), "{e:?}");
+    assert!(e.message.contains("\"missing\""), "{}", e.message);
+    assert!(!c.in_transaction(), "the transaction went with the session");
+    let e = c.query("INSERT INTO n VALUES (2)").await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Connection, "{e:?}");
+    let mut fresh = db.connect().await;
+    assert_eq!(scalar(&mut fresh, "SELECT count(*) FROM n").await, Value::Int(0), "nothing was committed");
+    drop(c);
+    db.drop(fresh).await;
+}
+
+#[tokio::test]
+async fn pg_copy_in_abort_or_drop_keeps_nothing() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_copy_abort").await else { return };
+    q(&mut c, "CREATE TABLE n (v int)").await;
+    // Large enough that rows reach the server before the abort, not only the client's buffer.
+    let rows = Bytes::from((1..=5000).map(|i| format!("{i}\n")).collect::<String>());
+
+    let mut copy = c.postgres_mut().unwrap().copy_in("COPY n FROM STDIN").await.unwrap();
+    copy.send(rows.clone()).await.unwrap();
+    copy.abort().await;
+    assert_eq!(scalar(&mut c, "SELECT count(*) FROM n").await, Value::Int(0));
+
+    let mut copy = c.postgres_mut().unwrap().copy_in("COPY n FROM STDIN").await.unwrap();
+    copy.send(rows.clone()).await.unwrap();
+    drop(copy);
+    assert_eq!(scalar(&mut c, "SELECT count(*) FROM n").await, Value::Int(0));
+
+    q(&mut c, "BEGIN").await;
+    let mut copy = c.postgres_mut().unwrap().copy_in("COPY n FROM STDIN").await.unwrap();
+    copy.send(rows).await.unwrap();
+    copy.abort().await;
+    assert!(c.in_transaction());
+    assert_eq!(c.query("SELECT 1").await.unwrap_err().code.as_deref(), Some("25P02"));
+    q(&mut c, "ROLLBACK").await;
+    assert_eq!(scalar(&mut c, "SELECT count(*) FROM n").await, Value::Int(0));
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_copy_out_yields_rows_and_round_trips_into_copy_in() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_copy_out").await else { return };
+    let csv = "COPY (SELECT g AS id, 'a,b' AS s, NULL::text AS n FROM generate_series(1, 3) g)
+               TO STDOUT WITH (FORMAT csv, HEADER)";
+    let chunks = copy_all(&mut c, csv).await;
+    assert_eq!(chunks, ["id,s,n\n", "1,\"a,b\",\n", "2,\"a,b\",\n", "3,\"a,b\",\n"].map(Bytes::from));
+
+    q(&mut c, "CREATE TABLE src (id int, t text, b bytea, j jsonb)").await;
+    q(
+        &mut c,
+        r#"INSERT INTO src VALUES (1, E'tab\there\nnew line \\ back', '\x00ff', '{"k": [1, null]}'),
+                                  (2, NULL, NULL, NULL), (3, '', '\x', 'null'), (4, '\N', NULL, '"s;"')"#,
+    )
+    .await;
+    q(&mut c, "CREATE TABLE dst (LIKE src)").await;
+    let chunks = copy_all(&mut c, "COPY src TO STDOUT").await;
+    assert_eq!(chunks.len(), 4, "one CopyData per row");
+    let mut copy = c.postgres_mut().unwrap().copy_in("COPY dst FROM STDIN").await.unwrap();
+    for chunk in chunks {
+        copy.send(chunk).await.unwrap();
+    }
+    assert_eq!(copy.finish().await.unwrap(), 4);
+    let src = q(&mut c, "SELECT * FROM src ORDER BY id").await.rows;
+    assert_eq!(src[3][1], Value::Text("\\N".into()), "a literal \\N string is not NULL");
+    assert_eq!(q(&mut c, "SELECT * FROM dst ORDER BY id").await.rows, src);
+
+    let e = c.postgres_mut().unwrap().copy_out("COPY missing TO STDOUT").await.err().unwrap();
+    assert_eq!((e.kind, e.code.as_deref()), (ErrorKind::Query, Some("42P01")));
+    assert_eq!(scalar(&mut c, "SELECT 1").await, Value::Int(1));
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_cancel_stops_a_long_copy_out() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_copy_cancel").await else { return };
+    let cancel = c.cancel_handle();
+    let started = Instant::now();
+    // In the select list the series streams; in FROM it would be materialized before the first row.
+    let sql = "COPY (SELECT generate_series(1, 50000000)) TO STDOUT";
+    let mut out = c.postgres_mut().unwrap().copy_out(sql).await.unwrap();
+    let read = async {
+        let mut rows = 0u64;
+        while let Some(chunk) = out.next().await {
+            match chunk {
+                Ok(_) => rows += 1,
+                Err(e) => return (rows, Some(e)),
+            }
+        }
+        (rows, None)
+    };
+    let cancelling = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel().await
+    };
+    let both = async { tokio::join!(read, cancelling) };
+    let ((rows, err), cancelled) = tokio::time::timeout(Duration::from_secs(10), both).await.expect("cancel");
+    cancelled.expect("cancel request");
+    let e = err.expect("the copy must end in an error, not run to completion");
+    assert_eq!((e.kind, e.code.as_deref()), (ErrorKind::Cancelled, Some("57014")));
+    assert!(rows > 0, "rows were streaming when the cancel landed");
+    assert!(started.elapsed() < Duration::from_secs(3), "cancel took {:?}", started.elapsed());
+    assert!(out.next().await.is_none());
+    drop(out);
+    assert_eq!(scalar(&mut c, "SELECT 1").await, Value::Int(1));
     db.drop(c).await;
 }
 
