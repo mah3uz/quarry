@@ -775,3 +775,210 @@ async fn a_mysql_warning_inside_a_batch_is_still_reported() {
     assert!(at(5).notices.iter().any(|n| n.message.contains("Data truncated")), "the last statement's warning has the server's text: {:?}", at(5).notices);
     db.drop(c).await;
 }
+
+/// Like `import`, but runs `\i file` with a nested importer and `\c` on a new connection, as the REPL does.
+async fn import_running_commands(conn: &mut Connection, path: &Path, opts: ImportOptions, spec: &ConnSpec) -> Outcome {
+    let backend = conn.backend();
+    let scan = prescan(|| input::open(path), backend, ";").expect("prescan");
+    let mut imp = Importer::new(input::open(path).expect("open"), Some(scan), backend, ";", "test".into(), opts);
+    loop {
+        match imp.step(conn).await {
+            Step::Running => {}
+            Step::Meta { text, .. } => match text.split_once(' ') {
+                Some(("\\i", file)) => {
+                    done(&import(conn, Path::new(file.trim()), ImportOptions::default()).await.outcome);
+                }
+                Some(("\\c", _)) => *conn = Connection::connect(spec).await.expect("reconnect"),
+                _ => panic!("unexpected client command {text}"),
+            },
+            Step::Finished(o) => return *o,
+        }
+    }
+}
+
+#[tokio::test]
+async fn mysql_from_line_replays_the_session_setup_before_it() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_h3").await else { return };
+    let script = "/*!40103 SET TIME_ZONE='+00:00' */;
+/*!40101 SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
+CREATE TABLE t (id int AUTO_INCREMENT PRIMARY KEY, v int);
+INSERT INTO t VALUES (5,5);
+INSERT INTO t VALUES (0,0);
+";
+    q(&mut c, "CREATE TABLE t (id int AUTO_INCREMENT PRIMARY KEY, v int)").await;
+    q(&mut c, "INSERT INTO t VALUES (5,5)").await;
+    let o = ImportOptions { from_line: Some(5), ..Default::default() };
+    let run = import(&mut c, &write("h3-my.sql", script), o).await;
+    let (_, facts) = done(&run.outcome);
+    assert!(facts.contains("session setup before line 5 replayed: SET TIME_ZONE='+00:00', SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO'"), "{facts}");
+    assert_eq!(one(&mut c, "SELECT id FROM t WHERE v = 0").await, "0", "without the dump's SQL_MODE, id 0 becomes the next AUTO_INCREMENT");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_from_line_replays_settings_and_connects_but_no_data_before_it() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_h3").await else { return };
+    let script = "\\connect quarry_test_import_pg_h3
+SELECT pg_catalog.set_config('search_path', 'h3s', false);
+CREATE SCHEMA h3s;
+CREATE TABLE h3s.t (a int);
+CREATE SEQUENCE h3s.seq;
+SELECT pg_catalog.setval('h3s.seq', 42, true);
+INSERT INTO t VALUES (1);
+";
+    q(&mut c, "CREATE SCHEMA h3s; CREATE TABLE h3s.t (a int); CREATE SEQUENCE h3s.seq").await;
+    let o = ImportOptions { from_line: Some(7), ..Default::default() };
+    let run = import(&mut c, &write("h3-pg.sql", script), o).await;
+    done(&run.outcome);
+    assert_eq!(run.metas, [("\\connect quarry_test_import_pg_h3".to_string(), 1)], "the database the rest belongs to");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM h3s.t").await, "1", "the INSERT found t through the replayed search_path");
+    assert_eq!(one(&mut c, "SELECT last_value FROM h3s.seq").await, "1", "setval writes data, so it isn't replayed");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_commit_by_an_included_script_is_counted_not_called_nothing_changed() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_h4").await else { return };
+    let inner = write("h4-inner.sql", "BEGIN;\nINSERT INTO nest VALUES (2);\nCOMMIT;\n");
+    let outer = format!("CREATE TABLE nest (a int);\nINSERT INTO nest VALUES (1);\n\\i {}\nINSERT INTO nope VALUES (3);\n", inner.display());
+    let o = import_running_commands(&mut c, &write("h4-outer.sql", outer), ImportOptions::default(), &db.spec).await;
+    let f = failed(&o);
+    assert_eq!(f.statement_line, Some(4));
+    assert_eq!(f.state, "2 statements before line 4 committed.");
+    assert_eq!(f.hint, Some(Hint::ResumeFrom(4)));
+    assert_eq!(one(&mut c, "SELECT string_agg(a::text, ',' ORDER BY a) FROM nest").await, "1,2");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_single_transaction_stops_when_an_included_script_ends_it() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_h4_single").await else { return };
+    let inner = write("h4s-inner.sql", "INSERT INTO nest VALUES (2);\nCOMMIT;\n");
+    let outer = format!("CREATE TABLE nest (a int);\nINSERT INTO nest VALUES (1);\n\\i {}\nINSERT INTO nest VALUES (3);\n", inner.display());
+    let o = import_running_commands(&mut c, &write("h4s-outer.sql", outer), opts(TxMode::Single, OnError::Stop), &db.spec).await;
+    let f = failed(&o);
+    assert_eq!(f.statement_line, Some(3));
+    assert_eq!(f.state, "\\i at line 3 ended the open transaction, which committed or rolled back 2 statements from line 1.");
+    assert_eq!(f.hint, None, "running the file again would repeat what the script committed");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM nest WHERE a = 3").await, "0", "nothing runs outside the one transaction");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_connect_drops_the_scripts_open_transaction_and_says_so() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_l4").await else { return };
+    let script = "CREATE TABLE l4 (a int);
+BEGIN;
+INSERT INTO l4 VALUES (1);
+\\c quarry_test_import_pg_l4
+INSERT INTO l4 VALUES (2);
+INSERT INTO nope VALUES (3);
+";
+    let o = import_running_commands(&mut c, &write("l4.sql", script), ImportOptions::default(), &db.spec).await;
+    let f = failed(&o);
+    assert_eq!(
+        f.state,
+        "2 statements before line 6 committed. \\c at line 4 replaced the connection, rolling back 2 statements from line 2 in its open transaction."
+    );
+    assert_eq!(f.hint, None, "resuming at line 6 would skip the rolled-back INSERT");
+    assert_eq!(one(&mut c, "SELECT string_agg(a::text, ',') FROM l4").await, "2");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_continue_stops_when_a_failure_outside_a_savepoint_aborts_the_transaction() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_m1").await else { return };
+    let script = "CREATE TABLE m1 (a int);\nINSERT INTO m1 VALUES (1);\nRELEASE SAVEPOINT nope;\nINSERT INTO m1 VALUES (2);\n";
+    let run = import(&mut c, &write("m1.sql", script), opts(TxMode::Auto, OnError::Continue)).await;
+    let f = failed(&run.outcome);
+    assert_eq!(f.statement_line, Some(3));
+    assert!(f.message.contains("aborted"), "{}", f.message);
+    assert_eq!(f.state, "Rolled back — nothing changed.");
+    assert_eq!(one(&mut c, "SELECT to_regclass('m1') IS NULL").await, "true");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_continue_skips_a_failed_prepare_inside_its_savepoint() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_m1_prepare").await else { return };
+    let script = "CREATE TABLE m1 (a int);\nINSERT INTO m1 VALUES (1);\nPREPARE p AS INSERT INTO missing_tbl VALUES ($1);\nINSERT INTO m1 VALUES (2);\n";
+    let run = import(&mut c, &write("m1-prepare.sql", script), opts(TxMode::Auto, OnError::Continue)).await;
+    done(&run.outcome);
+    assert_eq!(run.outcome.progress.errors, 1);
+    assert_eq!(one(&mut c, "SELECT string_agg(a::text, ',' ORDER BY a) FROM m1").await, "1,2");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn pg_commit_of_an_aborted_transaction_is_a_failure_not_an_import() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_m1_commit").await else { return };
+    let path = write("m1-commit.sql", "CREATE TABLE m1 (a int);\nINSERT INTO m1 VALUES (1);\n\\echo done\n");
+    let scan = prescan(|| input::open(&path), Backend::Postgres, ";").unwrap();
+    let mut imp = Importer::new(input::open(&path).unwrap(), Some(scan), Backend::Postgres, ";", "test".into(), ImportOptions::default());
+    let o = loop {
+        match imp.step(&mut c).await {
+            Step::Running => {}
+            // A command whose own failure aborted the import's transaction.
+            Step::Meta { .. } => assert!(c.query("SELECT 1/0").await.is_err()),
+            Step::Finished(o) => break *o,
+        }
+    };
+    let f = failed(&o);
+    assert_eq!(f.code.as_deref(), Some("25P02"));
+    assert_eq!(f.state, "Rolled back — nothing changed.");
+    assert_eq!(one(&mut c, "SELECT to_regclass('m1') IS NULL").await, "true");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn mysql_rollback_that_leaves_non_transactional_changes_says_so() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_m2").await else { return };
+    q(&mut c, "CREATE TABLE mi (a int) ENGINE=MyISAM").await;
+    let script = "INSERT INTO mi VALUES (1);\nINSERT INTO mi VALUES (2);\nINSERT INTO nope VALUES (3);\n";
+    let run = import(&mut c, &write("m2.sql", script), ImportOptions::default()).await;
+    let f = failed(&run.outcome);
+    assert_eq!(f.state, "Rolled back, but changes to non-transactional tables remain.");
+    assert_eq!(f.hint, None, "running the file again would insert the MyISAM rows twice");
+    assert_eq!(one(&mut c, "SELECT COUNT(*) FROM mi").await, "2");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn mysql_continue_stops_when_the_server_rolls_back_the_transaction() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_l5").await else { return };
+    q(&mut c, "CREATE TABLE l5 (a int) ENGINE=InnoDB").await;
+    q(&mut c, "CREATE PROCEDURE boom() BEGIN ROLLBACK; SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'boom'; END").await;
+    let script = "INSERT INTO l5 VALUES (1);\nCALL boom();\nINSERT INTO l5 VALUES (2);\n";
+    let run = import(&mut c, &write("l5.sql", script), opts(TxMode::Auto, OnError::Continue)).await;
+    let f = failed(&run.outcome);
+    assert_eq!(f.statement_line, Some(2));
+    assert!(f.message.contains("rolled back the transaction"), "{}", f.message);
+    assert_eq!(f.state, "Rolled back — nothing changed.");
+    assert_eq!(one(&mut c, "SELECT COUNT(*) FROM l5").await, "0", "the INSERT before the CALL went with the transaction");
+    db.drop(c).await;
+}
+
+#[test]
+fn prepare_transaction_and_commit_prepared_keep_a_script_out_of_the_import_transaction() {
+    let path = write("l2-prepare.sql", "INSERT INTO t VALUES (1);\nPREPARE TRANSACTION 'x';\nCOMMIT PREPARED 'x';\n");
+    let scan = prescan(|| input::open(&path), Backend::Postgres, ";").unwrap();
+    assert_eq!(scan.transaction_control, Some(Found { line: 2, what: "PREPARE".into() }));
+    assert_eq!(scan.non_transactional, Some(Found { line: 3, what: "COMMIT PREPARED".into() }));
+}
+
+#[tokio::test]
+async fn pg_commit_and_chain_leaves_a_transaction_open_and_counts_only_what_it_committed() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_l2").await else { return };
+    let script = "CREATE TABLE ch (a int);\nBEGIN;\nINSERT INTO ch VALUES (1);\nCOMMIT AND CHAIN;\nINSERT INTO ch VALUES (2);\n";
+    let run = import(&mut c, &write("l2-open.sql", script), ImportOptions::default()).await;
+    let (_, facts) = done(&run.outcome);
+    assert!(facts.contains("the script left a transaction open"), "{facts}");
+    q(&mut c, "ROLLBACK").await;
+    q(&mut c, "DROP TABLE ch").await;
+    let failing = format!("{script}INSERT INTO nope VALUES (3);\n");
+    let run = import(&mut c, &write("l2-fail.sql", failing), ImportOptions::default()).await;
+    let f = failed(&run.outcome);
+    assert_eq!(f.state, "Rolled back to line 5; 4 statements before it committed.");
+    assert_eq!(f.hint, Some(Hint::ResumeFrom(5)));
+    db.drop(c).await;
+}
