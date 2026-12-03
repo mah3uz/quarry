@@ -1,5 +1,6 @@
 pub mod input;
 pub mod reader;
+pub mod run;
 
 /// Compression of an input or output stream. Detected from magic bytes on input, chosen from the
 /// file extension on output.
