@@ -79,8 +79,7 @@ UNION ALL SELECT d.classid, d.objid, d.refclassid, d.refobjid, false FROM pg_dep
          (d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass)
          OR (d.classid IN ('pg_type'::regclass, 'pg_proc'::regclass) AND d.refclassid = 'pg_type'::regclass))))";
 
-/// The fifth column marks a column default or a constraint, which can be split from its table to break a cycle;
-/// the sixth a prerequisite that is a constraint.
+/// A dependent default or constraint can be split from its table to break a cycle; a prerequisite constraint may be promoted.
 const DEPENDS: &str = "\
 SELECT classid, objid, refclassid, refobjid,
        CASE classid WHEN 'pg_attrdef'::regclass THEN 'd' WHEN 'pg_constraint'::regclass THEN 'k' END,
@@ -427,7 +426,6 @@ struct Col {
     /// False for a column an inheritance child gets from its parents; a partition's columns are all its own.
     local: bool,
     default_oid: Option<u32>,
-    /// `SET STATISTICS`, `SET STORAGE` and `SET COMPRESSION` clauses that differ from the defaults.
     settings: Vec<String>,
 }
 
@@ -465,14 +463,12 @@ impl Constraint {
     }
 }
 
-/// A column default or table CHECK that depends on something, by its oid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Part {
     Default(u32),
     Check(u32),
 }
 
-/// A default or CHECK written apart from its table, after what it depends on.
 #[derive(Clone)]
 struct Split {
     part: Part,
@@ -496,10 +492,9 @@ struct Catalog {
     order_edges: HashSet<(usize, usize)>,
     /// What post-data objects of a relation need besides it; followed only to pick what a table filter pulls in.
     extra_edges: HashSet<(usize, usize)>,
-    /// Pre-data edges through a table's default or CHECK, which can be split from the table to break a cycle.
+    /// Through a table's default or CHECK, which can be split from the table to break a cycle.
     soft_edges: Vec<(usize, usize, Part)>,
-    /// Keys and unique constraints that a pre-data object relies on (a view grouping by a primary key), so they
-    /// are written with their table.
+    /// Keys a pre-data object relies on (a view grouping by a primary key), so they are written with their table.
     promoted: HashSet<u32>,
     /// (table oid, column) → (identity sequence, its options).
     identities: HashMap<(u32, i32), (String, String)>,
@@ -690,8 +685,7 @@ const LOCK_WAIT: &str = "10s";
 const NO_USAGE: &str = "SELECT quote_ident(n.nspname) FROM pg_namespace n
     WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' AND NOT has_schema_privilege(n.oid, 'USAGE') ORDER BY 1";
 
-/// Locks the tables before reading them, then fails if one was truncated or rewritten after the snapshot was
-/// taken: COPY would read the new contents, which the snapshot doesn't protect.
+/// A table truncated or rewritten after the snapshot would be copied from its new contents, which MVCC doesn't protect.
 async fn lock(pg: &PgConn, cat: &Catalog, tables: &[usize]) -> DbResult<()> {
     if tables.is_empty() {
         return Ok(());
@@ -725,9 +719,7 @@ async fn lock(pg: &PgConn, cat: &Catalog, tables: &[usize]) -> DbResult<()> {
     }
 }
 
-/// Pre-data in dependency order. A cycle through a table's default or CHECK (a function the default calls reads
-/// the table) is broken as pg_dump does: that default or CHECK is split out and written after what it needs.
-/// Indexes past the node list stand for the returned splits.
+/// Like pg_dump, breaks a cycle through a table's default or CHECK by writing it apart; indexes past the nodes are splits.
 fn order_pre_data(
     cat: &Catalog,
     chosen: &[usize],

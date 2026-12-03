@@ -475,8 +475,7 @@ async fn pg_dump_reloads_partitioned_and_inherited_tables() {
     q(&mut admin, &format!("DROP DATABASE {dst} WITH (FORCE)")).await;
 }
 
-/// Builds `source` in a fresh database, dumps it and loads the script with psql into another: (source,
-/// reloaded, script), or None when docker isn't available.
+/// (source, reloaded copy, script), or None when docker isn't available.
 async fn reload(admin: &mut Connection, name: &str, source: &[&str]) -> Option<(Connection, Connection, String)> {
     let (src, dst) = (format!("quarry_test_pgdump_{name}_src"), format!("quarry_test_pgdump_{name}_dst"));
     recreate(admin, &src).await;
@@ -506,8 +505,7 @@ async fn assert_same_answers(src: &mut Connection, dst: &mut Connection, queries
     }
 }
 
-/// From Postgres 18 a NOT NULL can be NOT VALID (existing NULLs stay) or NO INHERIT (children may hold NULLs):
-/// written as a plain NOT NULL, the reload rejects those rows and loses the whole table.
+/// Written as a plain NOT NULL, a NOT VALID or NO INHERIT one (Postgres 18) rejects the NULLs and the table reloads empty.
 #[tokio::test]
 async fn pg_dump_keeps_not_valid_and_no_inherit_not_null_constraints() {
     let Some(mut admin) = admin_or_skip().await else { return };
@@ -557,8 +555,7 @@ async fn pg_dump_creates_a_key_before_a_view_that_groups_by_it() {
     drop_pair(&mut admin, "pkview").await;
 }
 
-/// A default or CHECK calling a function that reads the table itself is a dependency cycle; the dump splits the
-/// default and the CHECK out of CREATE TABLE and adds them after the function, as pg_dump does.
+/// A default or CHECK calling a function that reads its own table is a cycle, which used to abort the dump.
 #[tokio::test]
 async fn pg_dump_breaks_a_cycle_through_a_default_or_check() {
     let Some(mut admin) = admin_or_skip().await else { return };
@@ -586,9 +583,7 @@ async fn pg_dump_breaks_a_cycle_through_a_default_or_check() {
     drop_pair(&mut admin, "cycle").await;
 }
 
-/// Properties a plain CREATE leaves at their defaults: storage parameters, replica identity, comments on
-/// sub-objects, a partition's own trigger state and per-column settings. A reloaded copy that lost them behaves
-/// differently (a disabled trigger fires again; logical replication sends less).
+/// A copy that lost these behaves differently: a disabled trigger fires again, logical replication sends less.
 #[tokio::test]
 async fn pg_dump_keeps_table_properties_and_reports_unreadable_schemas() {
     let Some(mut admin) = admin_or_skip().await else { return };
@@ -663,8 +658,7 @@ async fn pg_dump_keeps_table_properties_and_reports_unreadable_schemas() {
     assert!(header.contains(&"-- Skipped: schemas hidden (no USAGE privilege)"), "{header:?}");
 }
 
-/// TRUNCATE isn't MVCC-safe: committed between the dump's snapshot and its LOCK TABLE, the table would be
-/// dumped empty. And a dump queued behind an exclusive lock gives up rather than wait forever.
+/// TRUNCATE isn't MVCC-safe: committed between the snapshot and LOCK TABLE, the table would be dumped empty.
 #[tokio::test]
 async fn pg_dump_detects_a_truncate_before_its_lock_and_does_not_wait_forever() {
     let Some(mut admin) = admin_or_skip().await else { return };
