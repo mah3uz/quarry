@@ -167,14 +167,17 @@ pub enum TxEffect {
     None,
 }
 
+/// The session's transaction state once the statement succeeds (`COMMIT AND CHAIN` leaves one open).
 pub fn transaction_effect(sql: &str, backend: Backend) -> TxEffect {
     let sig = significant(sql, backend);
-    let words: Vec<&str> = sig.iter().filter_map(|s| s.word.as_deref()).take(2).collect();
+    let words: Vec<&str> = sig.iter().filter_map(|s| s.word.as_deref()).take(6).collect();
+    let chain = words.windows(2).any(|w| w == ["AND", "CHAIN"]);
     match words.as_slice() {
-        ["BEGIN", ..] | ["START", "TRANSACTION"] => TxEffect::Begin,
-        ["COMMIT", ..] | ["END", ..] | ["ABORT", ..] => TxEffect::End,
-        ["ROLLBACK", next] if *next != "TO" => TxEffect::End,
-        ["ROLLBACK"] => TxEffect::End,
+        ["BEGIN", ..] | ["START", "TRANSACTION", ..] => TxEffect::Begin,
+        ["COMMIT" | "ROLLBACK", "PREPARED", ..] => TxEffect::None,
+        ["ROLLBACK", ..] if words.contains(&"TO") => TxEffect::None,
+        ["COMMIT" | "END" | "ABORT" | "ROLLBACK", ..] if chain => TxEffect::Begin,
+        ["COMMIT" | "END" | "ABORT" | "ROLLBACK", ..] | ["PREPARE", "TRANSACTION", ..] => TxEffect::End,
         _ => TxEffect::None,
     }
 }
@@ -248,6 +251,14 @@ mod tests {
         assert_eq!(transaction_effect("begin", Backend::Postgres), TxEffect::Begin);
         assert_eq!(transaction_effect("rollback to savepoint a", Backend::Postgres), TxEffect::None);
         assert_eq!(transaction_effect("rollback", Backend::Postgres), TxEffect::End);
+        assert_eq!(transaction_effect("rollback work to savepoint a", Backend::MySql), TxEffect::None);
+        assert_eq!(transaction_effect("commit and chain", Backend::Postgres), TxEffect::Begin, "a new transaction is open");
+        assert_eq!(transaction_effect("ROLLBACK WORK AND CHAIN", Backend::MySql), TxEffect::Begin);
+        assert_eq!(transaction_effect("commit and no chain", Backend::Postgres), TxEffect::End);
+        assert_eq!(transaction_effect("prepare transaction 'x'", Backend::Postgres), TxEffect::End, "the session has no transaction after it");
+        assert_eq!(transaction_effect("prepare p as select 1", Backend::Postgres), TxEffect::None);
+        assert_eq!(transaction_effect("commit prepared 'x'", Backend::Postgres), TxEffect::None, "it can't run in a transaction block, so it ends none");
+        assert_eq!(transaction_effect("start transaction read only", Backend::MySql), TxEffect::Begin);
         assert_eq!(use_database("use `my db`", Backend::MySql).as_deref(), Some("my db"));
     }
 

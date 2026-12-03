@@ -49,7 +49,7 @@ impl FileOut {
     pub fn create(path: &Path, overwrite: bool) -> io::Result<FileOut> {
         // Renaming over a symlink would replace the link itself, so write where it points.
         let resolved = match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_symlink() => Some(fs::canonicalize(path)?),
+            Ok(m) if m.file_type().is_symlink() && fs::metadata(path).is_ok_and(|t| t.is_file()) => Some(fs::canonicalize(path)?),
             _ => None,
         };
         let path = resolved.as_deref().unwrap_or(path);

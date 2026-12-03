@@ -1113,3 +1113,21 @@ fn psql_on_error_stop_at_the_top_of_a_script_runs_and_off_continues_past_an_erro
     assert!(on.status.success() && stdout(&on).contains("one"), "{}{}", stdout(&on), stderr(&on));
     assert!(stdout(&off).contains("two"), "the script went on after the error: {}{}", stdout(&off), stderr(&off));
 }
+
+#[test]
+fn an_included_script_that_commits_is_not_reported_as_nothing_changed() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    let db = server_db(&url, "quarry_test_cli_nested_commit");
+    let dir = test_dir("nested-commit");
+    let inner = dir.join("inner.sql");
+    std::fs::write(&inner, "BEGIN;\nINSERT INTO nest VALUES (2);\nCOMMIT;\n").unwrap();
+    let outer = dir.join("outer.sql");
+    let script = format!("CREATE TABLE nest (a int);\nINSERT INTO nest VALUES (1);\n\\i {}\nINSERT INTO nope VALUES (3);\n", inner.display());
+    std::fs::write(&outer, script).unwrap();
+    let o = quarry(&[&db, "-f", outer.to_str().unwrap()], None);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("2 statements before line 4 committed."), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("nothing changed"), "{}", stderr(&o));
+    let o = quarry(&[&db, "-e", "select string_agg(a::text, ',' order by a) as v from nest"], None);
+    assert_eq!(stdout(&o), "v\n1,2\n");
+}
