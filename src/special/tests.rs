@@ -93,6 +93,8 @@ fn bare_words() {
     assert_eq!(ok("pager less -S", MySql), Special::Pager(Some("less -S".into())));
     assert_eq!(ok("delimiter //", MySql), Special::Delimiter("//".into()));
     assert!(err("delimiter", MySql).contains("delimiter"));
+    assert_eq!(ok("DELIMITER ;", MySql), Special::Delimiter(";".into()), "mysqldump restores the default this way");
+    assert_eq!(ok("delimiter ;;", MySql), Special::Delimiter(";;".into()));
     assert_eq!(ok("system ls -la", MySql), Special::System { command: "ls -la".into() });
     assert_eq!(ok("prompt \\u@\\h> ", MySql), Special::Prompt(Some("\\u@\\h>".into())));
 }
