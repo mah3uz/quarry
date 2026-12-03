@@ -1,5 +1,5 @@
 use crate::db::Backend;
-use crate::sql::lexer::{Token, TokenKind, tokenize};
+use crate::sql::lexer::{Token, TokenKind, is_space, tokenize, tokens};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Terminator {
@@ -22,45 +22,46 @@ pub struct Statement {
 }
 
 /// Splits `src` into statements. Semicolons inside strings, comments, dollar quotes,
-/// trigger / routine bodies (`BEGIN … END`) and pg `BEGIN ATOMIC` blocks do not split.
-/// With a custom `delimiter` (MySQL `DELIMITER //`), `;` is ordinary text.
+/// trigger / routine bodies (`BEGIN … END`) and pg `BEGIN ATOMIC` blocks do not split, nor,
+/// on Postgres, inside parentheses (as psql). With a custom `delimiter` (MySQL `DELIMITER //`),
+/// `;` is ordinary text.
 pub fn split(src: &str, backend: Backend, delimiter: &str) -> Vec<Statement> {
-    let tokens = tokenize(src, backend);
-    let words_upper: Vec<Option<String>> = tokens
-        .iter()
-        .map(|t| t.is_word().then(|| t.text(src).to_ascii_uppercase()))
-        .collect();
+    let mut code = tokens(src, backend).filter(|t| !t.is_trivia()).peekable();
     let semicolon = delimiter.is_empty() || delimiter == ";";
     let mut out = Vec::new();
     let mut stmt_start: Option<usize> = None;
     let mut last_end = 0usize;
     let mut routine = RoutineState::default();
-    let mut i = 0;
+    let mut parens = 0usize;
+    let mut prev: Option<Token> = None;
 
-    while i < tokens.len() {
-        let t = tokens[i];
-        if t.is_trivia() {
-            i += 1;
+    while let Some(t) = code.next() {
+        let in_parens = backend == Backend::Postgres && parens > 0;
+        let term = (routine.depth == 0).then(|| terminator_at(src, t, code.peek().copied(), semicolon, delimiter, in_parens));
+        if let Some(Some((term, stop))) = term {
+            if let Some(s) = stmt_start.take() {
+                push(&mut out, src, s, last_end, term);
+            }
+            routine = RoutineState::default();
+            parens = 0;
+            prev = Some(t);
+            while let Some(n) = code.next_if(|n| n.start < stop) {
+                prev = Some(n);
+            }
             continue;
         }
-        let at_depth0 = routine.depth == 0;
-
-        if at_depth0
-            && let Some((term, next)) = terminator_at(src, &tokens, i, semicolon, delimiter) {
-                if let Some(s) = stmt_start.take() {
-                    push(&mut out, src, s, last_end, term);
-                }
-                routine = RoutineState::default();
-                i = next;
-                continue;
-            }
 
         if stmt_start.is_none() {
             stmt_start = Some(t.start);
         }
-        routine.observe(i, &tokens, &words_upper, backend);
+        match t.kind {
+            TokenKind::LParen => parens += 1,
+            TokenKind::RParen => parens = parens.saturating_sub(1),
+            _ => {}
+        }
+        routine.observe(src, t, prev, code.peek().copied(), backend);
+        prev = Some(t);
         last_end = t.end;
-        i += 1;
     }
     if let Some(s) = stmt_start {
         push(&mut out, src, s, last_end, Terminator::None);
@@ -82,47 +83,40 @@ pub fn has_unterminated(src: &str, backend: Backend) -> bool {
 }
 
 fn push(out: &mut Vec<Statement>, src: &str, start: usize, end: usize, term: Terminator) {
-    let text = src[start..end].trim();
+    let text = src[start..end].trim_matches(is_space);
     if text.is_empty() {
         return;
     }
     out.push(Statement { text: text.to_string(), start, end, terminator: term });
 }
 
+/// The terminator that starts at code token `t` (`next` is the code token after it), with the
+/// offset where it ends. Like psql, `\g` ends a statement inside parentheses and `;` doesn't.
 fn terminator_at(
     src: &str,
-    tokens: &[Token],
-    i: usize,
+    t: Token,
+    next: Option<Token>,
     semicolon: bool,
     delimiter: &str,
+    in_parens: bool,
 ) -> Option<(Terminator, usize)> {
-    let t = tokens[i];
     if t.kind == TokenKind::Backslash {
-        if let Some(n) = tokens.get(i + 1)
-            && n.start == t.end {
-                match n.text(src) {
-                    "G" => return Some((Terminator::Vertical, i + 2)),
-                    "g" => return Some((Terminator::Go, i + 2)),
-                    _ => {}
-                }
-            }
-        return None;
+        let n = next.filter(|n| n.start == t.end)?;
+        return match n.text(src) {
+            "G" => Some((Terminator::Vertical, n.end)),
+            "g" => Some((Terminator::Go, n.end)),
+            _ => None,
+        };
     }
     if semicolon {
-        return (t.kind == TokenKind::Semicolon).then_some((Terminator::Delimiter, i + 1));
+        return (t.kind == TokenKind::Semicolon && !in_parens).then_some((Terminator::Delimiter, t.end));
     }
     if matches!(t.kind, TokenKind::String | TokenKind::QuotedIdent) {
         return None;
     }
-    if src[t.start..].starts_with(delimiter) {
-        let stop = t.start + delimiter.len();
-        let mut j = i;
-        while j < tokens.len() && tokens[j].start < stop {
-            j += 1;
-        }
-        return Some((Terminator::Delimiter, j));
-    }
-    None
+    src[t.start..]
+        .starts_with(delimiter)
+        .then_some((Terminator::Delimiter, t.start + delimiter.len()))
 }
 
 /// Tracks `BEGIN … END` nesting inside CREATE TRIGGER / FUNCTION / PROCEDURE / EVENT bodies.
@@ -130,68 +124,48 @@ fn terminator_at(
 struct RoutineState {
     /// Number of significant tokens seen in this statement.
     seen: usize,
-    /// Token index where this statement starts.
-    start: usize,
+    /// Whether the statement's first word is CREATE, once a word was seen.
+    create: Option<bool>,
     in_routine: bool,
     depth: usize,
 }
 
 impl RoutineState {
-    fn observe(&mut self, i: usize, tokens: &[Token], words: &[Option<String>], backend: Backend) {
+    /// `prev` and `next` are the code tokens around `t`.
+    fn observe(&mut self, src: &str, t: Token, prev: Option<Token>, next: Option<Token>, backend: Backend) {
         self.seen += 1;
-        if self.seen == 1 {
-            self.start = i;
-        }
-        let Some(w) = words[i].as_deref() else {
+        if !t.is_word() {
             return;
-        };
+        }
+        let is = |t: Option<Token>, words: &[&str]| word_in(src, t, words);
         if !self.in_routine {
-            if self.seen <= 12 && matches!(w, "TRIGGER" | "FUNCTION" | "PROCEDURE" | "EVENT") {
-                self.in_routine = first_word(&words[self.start..i]) == Some("CREATE");
+            if self.seen <= 12 && is(Some(t), &["TRIGGER", "FUNCTION", "PROCEDURE", "EVENT"]) {
+                self.in_routine = self.create == Some(true);
             }
+            self.create.get_or_insert_with(|| is(Some(t), &["CREATE"]));
             return;
         }
-        let next = next_word(tokens, words, i);
-        match w {
-            "BEGIN" => {
-                let opens = match backend {
-                    Backend::Postgres => next == Some("ATOMIC"),
-                    _ => !matches!(next, Some("TRANSACTION" | "WORK")),
-                };
-                if opens {
-                    self.depth += 1;
-                }
+        if is(Some(t), &["BEGIN"]) {
+            let opens = match backend {
+                Backend::Postgres => is(next, &["ATOMIC"]),
+                _ => !is(next, &["TRANSACTION", "WORK"]),
+            };
+            if opens {
+                self.depth += 1;
             }
-            "CASE" if self.depth > 0 => {
-                // `END CASE` closes a CASE statement: the CASE after END is not an opener
-                if prev_word(tokens, words, i) != Some("END") {
-                    self.depth += 1;
-                }
+        } else if self.depth > 0 && is(Some(t), &["CASE"]) {
+            // `END CASE` closes a CASE statement: the CASE after END is not an opener
+            if !is(prev, &["END"]) {
+                self.depth += 1;
             }
-            "END" if self.depth > 0
-                && !matches!(next, Some("IF" | "LOOP" | "WHILE" | "REPEAT" | "FOR")) => {
-                    self.depth -= 1;
-                }
-            _ => {}
+        } else if self.depth > 0 && is(Some(t), &["END"]) && !is(next, &["IF", "LOOP", "WHILE", "REPEAT", "FOR"]) {
+            self.depth -= 1;
         }
     }
 }
 
-fn first_word(words: &[Option<String>]) -> Option<&str> {
-    words.iter().flatten().next().map(String::as_str)
-}
-
-fn next_word<'a>(tokens: &[Token], words: &'a [Option<String>], i: usize) -> Option<&'a str> {
-    (i + 1..tokens.len())
-        .find(|&j| !tokens[j].is_trivia())
-        .and_then(|j| words[j].as_deref())
-}
-
-fn prev_word<'a>(tokens: &[Token], words: &'a [Option<String>], i: usize) -> Option<&'a str> {
-    (0..i)
-        .rev()
-        .find(|&j| !tokens[j].is_trivia())
-        .and_then(|j| words[j].as_deref())
+fn word_in(src: &str, t: Option<Token>, words: &[&str]) -> bool {
+    t.is_some_and(|t| t.is_word() && words.iter().any(|w| t.text(src).eq_ignore_ascii_case(w)))
 }
 
 #[cfg(test)]
@@ -282,6 +256,43 @@ mod tests {
         assert_eq!(v[0].terminator, Terminator::Vertical);
         assert_eq!(v[0].text, "select 1");
         assert_eq!(v[1].terminator, Terminator::None);
+    }
+
+    /// pg_get_ruledef / pg_dump output for a rule with two actions.
+    const PG_RULE: &str = "CREATE RULE r2 AS\n    ON INSERT TO public.log DO ( UPDATE public.counters SET n = 0;\n DELETE FROM public.cache;\n);\nselect 1;\n";
+
+    #[test]
+    fn pg_semicolon_inside_parentheses_does_not_split() {
+        let v = texts(PG_RULE, Backend::Postgres);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert!(v[0].starts_with("CREATE RULE") && v[0].ends_with("cache;\n)"), "{}", v[0]);
+        assert_eq!(texts("select 1); select 2;", Backend::Postgres), vec!["select 1)", "select 2"], "depth stays at 0");
+        assert_eq!(texts("select array[1; 2];", Backend::Postgres).len(), 2, "psql counts parentheses only");
+        let v = split("select (1 \\g select 2;", Backend::Postgres, ";");
+        assert_eq!(v.iter().map(|s| (s.text.as_str(), s.terminator)).collect::<Vec<_>>(), [
+            ("select (1", Terminator::Go),
+            ("select 2", Terminator::Delimiter)
+        ]);
+        assert!(!ends_with_terminator("select (1;", Backend::Postgres, ";"));
+    }
+
+    #[test]
+    fn mysql_and_sqlite_split_inside_parentheses_like_their_clients() {
+        for b in [Backend::MySql, Backend::Sqlite] {
+            assert_eq!(texts("select (1; select 2);", b), vec!["select (1", "select 2)"], "{b:?}");
+        }
+    }
+
+    #[test]
+    fn mysql_double_dash_before_a_digit_is_minus_minus() {
+        let src = "UPDATE t SET a=a--1;\nINSERT INTO t VALUES (10);\nselect 1 -- c;\n;";
+        assert_eq!(texts(src, Backend::MySql), vec!["UPDATE t SET a=a--1", "INSERT INTO t VALUES (10)", "select 1"]);
+    }
+
+    #[test]
+    fn only_lexer_whitespace_is_trimmed() {
+        let v = texts("select 1;\n\u{a0}DELETE FROM nb\u{a0};\u{2003}", Backend::Postgres);
+        assert_eq!(v, vec!["select 1", "\u{a0}DELETE FROM nb\u{a0}", "\u{2003}"]);
     }
 
     #[test]

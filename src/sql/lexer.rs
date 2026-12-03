@@ -59,7 +59,24 @@ impl Token {
 }
 
 pub fn tokenize(src: &str, backend: Backend) -> Vec<Token> {
-    Lexer { src, bytes: src.as_bytes(), pos: 0, backend }.run()
+    let mut out = Vec::with_capacity(src.len() / 3 + 1);
+    out.extend(tokens(src, backend));
+    out
+}
+
+/// The tokens of `src`, lexed as they are pulled.
+pub fn tokens(src: &str, backend: Backend) -> impl Iterator<Item = Token> + '_ {
+    Lexer { src, bytes: src.as_bytes(), pos: 0, backend }
+}
+
+/// The token that starts at byte `pos` of `src`, a token boundary before its end.
+pub fn token_at(src: &str, pos: usize, backend: Backend) -> Token {
+    Lexer { src, bytes: src.as_bytes(), pos, backend }.next().expect("pos is inside src")
+}
+
+/// The whitespace the lexer skips between tokens.
+pub fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0b' | '\x0c')
 }
 
 /// Unquotes an identifier token's text: `"a""b"` -> `a"b`, `` `x` `` -> `x`, `[x]` -> `x`.
@@ -90,15 +107,11 @@ impl<'a> Lexer<'a> {
         *self.bytes.get(self.pos + off).unwrap_or(&0)
     }
 
-    fn run(mut self) -> Vec<Token> {
-        let mut out = Vec::with_capacity(self.bytes.len() / 3 + 1);
-        while self.pos < self.bytes.len() {
-            let start = self.pos;
-            let (kind, unterminated) = self.next_kind();
-            debug_assert!(self.pos > start);
-            out.push(Token { kind, start, end: self.pos, unterminated });
-        }
-        out
+    /// MySQL reads `--` as a comment only before whitespace, a control character or the end.
+    fn line_comment_here(&self) -> bool {
+        self.peek(0) == b'-'
+            && self.peek(1) == b'-'
+            && (self.backend != Backend::MySql || matches!(self.peek(2), 0..=b' ' | 0x7f))
     }
 
     fn next_kind(&mut self) -> (TokenKind, bool) {
@@ -106,13 +119,13 @@ impl<'a> Lexer<'a> {
         let my = self.backend == Backend::MySql;
         let pg = self.backend == Backend::Postgres;
         match c {
-            b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => {
-                while matches!(self.peek(0), b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
+            _ if is_space(c as char) => {
+                while is_space(self.peek(0) as char) {
                     self.pos += 1;
                 }
                 (TokenKind::Whitespace, false)
             }
-            b'-' if self.peek(1) == b'-' => {
+            b'-' if self.line_comment_here() => {
                 self.skip_line();
                 (TokenKind::LineComment, false)
             }
@@ -234,8 +247,7 @@ impl<'a> Lexer<'a> {
                 let start = self.pos;
                 // Backticks belong to Postgres operator names but open a quoted identifier elsewhere.
                 while is_op_char(self.peek(0)) && (pg || self.peek(0) != b'`') {
-                    let comment_start = (self.peek(0) == b'-' && self.peek(1) == b'-')
-                        || (self.peek(0) == b'/' && self.peek(1) == b'*');
+                    let comment_start = self.line_comment_here() || (self.peek(0) == b'/' && self.peek(1) == b'*');
                     if comment_start && self.pos > start {
                         break;
                     }
@@ -397,6 +409,20 @@ impl<'a> Lexer<'a> {
     }
 }
 
+impl Iterator for Lexer<'_> {
+    type Item = Token;
+
+    fn next(&mut self) -> Option<Token> {
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        let start = self.pos;
+        let (kind, unterminated) = self.next_kind();
+        debug_assert!(self.pos > start);
+        Some(Token { kind, start, end: self.pos, unterminated })
+    }
+}
+
 fn utf8_len(b: u8) -> usize {
     match b {
         0xF0..=0xFF => 4,
@@ -514,5 +540,31 @@ mod tests {
         let k = kinds("a <>-- c\n b", Backend::Postgres);
         assert_eq!(k[1], (TokenKind::Operator, "<>"));
         assert_eq!(k[2].0, TokenKind::LineComment);
+        let k = kinds("a <>--\tc\n b", Backend::MySql);
+        assert_eq!(k[1], (TokenKind::Operator, "<>"));
+        assert_eq!(k[2].0, TokenKind::LineComment);
+    }
+
+    #[test]
+    fn mysql_double_dash_needs_a_space_or_control_character_after_it() {
+        // the server reads `a--1;` as `a - -1;`, so the `;` ends the statement
+        let k = kinds("a=a--1;", Backend::MySql);
+        assert!(!k.iter().any(|t| t.0 == TokenKind::LineComment), "{k:?}");
+        assert_eq!(k.last().unwrap().0, TokenKind::Semicolon);
+        for src in ["a-- x;", "a--\tx;", "a--\n;", "a--", "a--\x01;"] {
+            assert!(kinds(src, Backend::MySql).iter().any(|t| t.0 == TokenKind::LineComment), "{src:?}");
+        }
+        assert_eq!(kinds("a=a--1;", Backend::Postgres)[3].0, TokenKind::LineComment);
+        assert_eq!(kinds("a=a--1;", Backend::Sqlite)[3].0, TokenKind::LineComment);
+    }
+
+    #[test]
+    fn token_at_and_tokens_agree_with_tokenize() {
+        let src = "select $a$ x; $a$, 'q''s' /* c */ -- d\n;";
+        let all = tokenize(src, Backend::Postgres);
+        assert_eq!(tokens(src, Backend::Postgres).collect::<Vec<_>>(), all);
+        for t in &all {
+            assert_eq!(token_at(src, t.start, Backend::Postgres), *t);
+        }
     }
 }

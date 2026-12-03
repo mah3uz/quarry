@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead};
 
 use crate::db::Backend;
-use crate::sql::lexer::{Token, TokenKind, tokenize};
+use crate::sql::lexer::{Token, TokenKind, is_space, token_at, tokens};
 use crate::sql::split::{self, Statement, Terminator};
 
 const COPY_BATCH: usize = 64 * 1024;
@@ -43,6 +43,8 @@ pub struct ScriptReader<R: BufRead> {
     open: Option<Resume>,
     /// A candidate terminator was inside a routine body; only an `END` can close that body.
     need_end: bool,
+    /// Parenthesis depth of the current statement; on Postgres `;` ends it only at 0.
+    parens: usize,
     /// An offset in `buf` and its line number.
     mark: (usize, u64),
     next_line: u64,
@@ -86,6 +88,7 @@ impl<R: BufRead> ScriptReader<R> {
             first_code: None,
             open: None,
             need_end: false,
+            parens: 0,
             mark: (0, 1),
             next_line: 1,
             copy: None,
@@ -156,7 +159,7 @@ impl<R: BufRead> ScriptReader<R> {
 
     /// Consumes a `DELIMITER x` line or queues a client command; the buffer holds only trivia.
     fn command(&mut self, text: &str, bad: &[(usize, u8)], n: u64) -> io::Result<bool> {
-        let t = text.trim();
+        let t = text.trim_matches(is_space);
         let delimiter = delimiter_arg(t);
         if delimiter.is_none() && !is_meta(t, self.backend) {
             return Ok(false);
@@ -198,48 +201,51 @@ impl<R: BufRead> ScriptReader<R> {
     /// Examines the tokens from `scanned` on. Without `eof`, a last token that isn't the
     /// whitespace holding the final newline is open and is left for the next line.
     fn scan(&mut self, eof: bool) -> io::Result<()> {
-        let base = self.scanned;
-        let toks = tokenize(&self.buf[base..], self.backend);
-        let mut settled = toks.len();
-        if !eof && toks.last().is_some_and(|t| t.kind != TokenKind::Whitespace) {
-            settled -= 1;
-        }
-        let limit = toks.get(settled).map_or(self.buf.len() - base, |t| t.start);
+        let mut pos = self.scanned;
         let mut deferred = false;
-        let mut i = 0;
-        while i < settled {
-            let t = toks[i];
+        let open = loop {
+            if pos == self.buf.len() {
+                break None;
+            }
+            let t = token_at(&self.buf, pos, self.backend);
+            if !settled(t, &self.buf, eof) {
+                break Some(t);
+            }
+            pos = t.end;
             if t.is_trivia() {
-                i += 1;
                 continue;
             }
-            self.first_code.get_or_insert(base + t.start);
-            let src = &self.buf[base..];
-            if t.is_word() && t.text(src).eq_ignore_ascii_case("end") {
+            self.first_code.get_or_insert(t.start);
+            if t.is_word() && t.text(&self.buf).eq_ignore_ascii_case("end") {
                 self.need_end = false;
             }
-            match candidate(src, &toks[..settled], i, &self.delimiter, limit) {
-                Candidate::No => i += 1,
+            let in_parens = self.backend == Backend::Postgres && self.parens > 0;
+            match candidate(&self.buf, t, &self.delimiter, self.backend, in_parens, eof) {
                 Candidate::Defer => {
-                    settled = i;
                     deferred = true;
+                    break Some(t);
                 }
-                Candidate::At(next) => {
-                    if !self.need_end && self.confirm(base + toks[next - 1].end)? {
-                        if self.copy.is_some() {
-                            return self.start_copy(&toks[next..]);
-                        }
-                        i = next;
-                    } else {
+                Candidate::At(next) if !self.need_end && self.confirm(next)? => {
+                    if self.copy.is_some() {
+                        return self.start_copy(next);
+                    }
+                    pos = next;
+                }
+                found => {
+                    if matches!(found, Candidate::At(_)) {
                         self.need_end = true;
-                        i += 1;
+                    }
+                    match t.kind {
+                        TokenKind::LParen => self.parens += 1,
+                        TokenKind::RParen => self.parens = self.parens.saturating_sub(1),
+                        _ => {}
                     }
                 }
             }
-        }
-        match toks.get(settled) {
-            Some(&t) => {
-                self.scanned = base + t.start;
+        };
+        match open {
+            Some(t) => {
+                self.scanned = t.start;
                 if !t.is_trivia() {
                     self.first_code.get_or_insert(self.scanned);
                 }
@@ -265,6 +271,7 @@ impl<R: BufRead> ScriptReader<R> {
         self.start = end;
         self.first_code = None;
         self.need_end = false;
+        self.parens = 0;
         Ok(true)
     }
 
@@ -273,8 +280,8 @@ impl<R: BufRead> ScriptReader<R> {
         for (k, s) in stmts.into_iter().enumerate() {
             let (a, b) = (self.start + s.start, self.start + s.end);
             let seg = &self.buf[a..b];
-            let lo = a + seg.len() - seg.trim_start().len();
-            let hi = a + seg.trim_end().len();
+            let lo = a + seg.len() - seg.trim_start_matches(is_space).len();
+            let hi = a + seg.trim_end_matches(is_space).len();
             let line = self.line_at(lo);
             let (text, raw) = self.text_and_raw(lo, hi, s.text);
             if self.backend == Backend::Postgres && is_copy_from_stdin(&text) {
@@ -288,8 +295,8 @@ impl<R: BufRead> ScriptReader<R> {
         Ok(())
     }
 
-    fn start_copy(&mut self, rest: &[Token]) -> io::Result<()> {
-        if !rest.iter().all(|t| t.is_trivia() && !t.unterminated) {
+    fn start_copy(&mut self, rest: usize) -> io::Result<()> {
+        if !tokens(&self.buf[rest..], self.backend).all(|t| t.is_trivia() && !t.unterminated) {
             let line = self.copy.as_ref().map_or(0, |c| c.line);
             return Err(invalid(format!("line {line}: COPY … FROM stdin must end its line")));
         }
@@ -410,37 +417,43 @@ impl Resume {
             Resume::Closer(c) => line.contains(c),
             Resume::Prefix(p) => {
                 let s = format!("{p}{line}");
-                tokenize(&s, backend).first().is_some_and(|t| t.end < s.len())
+                tokens(&s, backend).next().is_some_and(|t| t.end < s.len())
             }
         }
     }
 }
 
-/// `split`'s terminator test at token `i`, over settled tokens only: `Defer` when a custom
-/// delimiter would reach into the open token after `limit`.
-fn candidate(src: &str, toks: &[Token], i: usize, delimiter: &str, limit: usize) -> Candidate {
-    let t = toks[i];
+/// Without `eof`, the last token in `buf` may still grow unless it is the whitespace holding the
+/// line's final newline.
+fn settled(t: Token, buf: &str, eof: bool) -> bool {
+    eof || t.end < buf.len() || t.kind == TokenKind::Whitespace
+}
+
+/// `split`'s terminator test at settled code token `t`, with the offset where the terminator
+/// ends: `Defer` when a custom delimiter would reach into a token that isn't settled.
+fn candidate(buf: &str, t: Token, delimiter: &str, backend: Backend, in_parens: bool, eof: bool) -> Candidate {
+    let next = |at: usize| (at < buf.len()).then(|| token_at(buf, at, backend)).filter(|n| settled(*n, buf, eof));
     if t.kind == TokenKind::Backslash {
-        return match toks.get(i + 1) {
-            Some(n) if n.start == t.end && matches!(n.text(src), "G" | "g") => Candidate::At(i + 2),
+        return match next(t.end) {
+            Some(n) if matches!(n.text(buf), "G" | "g") => Candidate::At(n.end),
             _ => Candidate::No,
         };
     }
     if delimiter.is_empty() || delimiter == ";" {
-        return if t.kind == TokenKind::Semicolon { Candidate::At(i + 1) } else { Candidate::No };
+        return if t.kind == TokenKind::Semicolon && !in_parens { Candidate::At(t.end) } else { Candidate::No };
     }
-    if matches!(t.kind, TokenKind::String | TokenKind::QuotedIdent) || !src[t.start..].starts_with(delimiter) {
+    if matches!(t.kind, TokenKind::String | TokenKind::QuotedIdent) || !buf[t.start..].starts_with(delimiter) {
         return Candidate::No;
     }
     let stop = t.start + delimiter.len();
-    if stop > limit {
-        return Candidate::Defer;
+    let mut end = t.end;
+    while end < stop {
+        match next(end) {
+            Some(n) => end = n.end,
+            None => return Candidate::Defer,
+        }
     }
-    let mut j = i;
-    while j < toks.len() && toks[j].start < stop {
-        j += 1;
-    }
-    Candidate::At(j)
+    Candidate::At(end)
 }
 
 fn decode(bytes: Vec<u8>) -> (String, Vec<(usize, u8)>) {
@@ -464,10 +477,10 @@ fn decode(bytes: Vec<u8>) -> (String, Vec<(usize, u8)>) {
 
 fn delimiter_arg(t: &str) -> Option<&str> {
     let rest = t.get(..9).filter(|w| w.eq_ignore_ascii_case("delimiter")).map(|_| &t[9..])?;
-    if !rest.starts_with(char::is_whitespace) {
+    if !rest.starts_with(is_space) {
         return None;
     }
-    rest.split_whitespace().next()
+    rest.split(is_space).find(|w| !w.is_empty())
 }
 
 fn is_meta(t: &str, backend: Backend) -> bool {
@@ -477,7 +490,7 @@ fn is_meta(t: &str, backend: Backend) -> bool {
 }
 
 fn is_copy_from_stdin(sql: &str) -> bool {
-    let mut words = tokenize(sql, Backend::Postgres).into_iter().filter(|t| !t.is_trivia()).map(|t| t.text(sql));
+    let mut words = tokens(sql, Backend::Postgres).filter(|t| !t.is_trivia()).map(|t| t.text(sql));
     if !words.next().is_some_and(|w| w.eq_ignore_ascii_case("copy")) {
         return false;
     }
