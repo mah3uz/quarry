@@ -4,6 +4,8 @@ What changed in each release of quarry, newest first. Each release's section is 
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-03 18:59 +06:00
+
 ### Added
 
 - **Compressed dumps load directly.** `\i`, `-f` and piped input read `.sql.gz`, `.sql.zst`, and a `.sql` inside a
