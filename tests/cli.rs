@@ -797,6 +797,50 @@ fn dump_of_a_missing_table_fails_and_leaves_no_file() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
+#[test]
+fn dump_to_stdout_that_fails_part_way_ends_with_a_failure_marker() {
+    use std::io::{Seek, SeekFrom};
+    let db = temp_db("dump-corrupt");
+    let seed = "create table a (x);\ninsert into a values (1), (2);\ncreate table b (y);\ninsert into b values (3);\n";
+    assert!(quarry(&[&db], Some(seed)).status.success());
+    let last = |q: &str| tsv(&db, q).lines().last().unwrap().trim().parse::<u64>().unwrap();
+    let (root, page) = (last("select rootpage from sqlite_master where name = 'b'"), last("pragma page_size"));
+    let mut f = std::fs::OpenOptions::new().write(true).open(&db).unwrap();
+    f.seek(SeekFrom::Start((root - 1) * page)).unwrap();
+    f.write_all(&vec![0xff; page as usize]).unwrap();
+    drop(f);
+
+    let o = quarry(&[&db, "--dump", "-"], None);
+    assert!(!o.status.success());
+    let out = stdout(&o);
+    assert!(out.contains("INSERT INTO \"a\""), "the part before the failure is there: {out}");
+    assert!(out.ends_with("\n-- quarry dump FAILED: database disk image is malformed\n"), "{out}");
+}
+
+#[test]
+fn dump_into_a_directory_fails_before_dumping() {
+    let db = temp_db("dump-dir");
+    assert!(quarry(&[&db], Some(DUMP_SEED)).status.success());
+    let dir = test_dir("dump-dir");
+    let o = quarry(&[&db], Some(&format!("\\dump -o {} nope\n", dir.display())));
+    let err = stderr(&o);
+    assert!(err.contains("is a directory") && !err.contains("no such table"), "refused before the dump ran: {err}");
+    let o = quarry(&[&db, "--dump", dir.to_str().unwrap()], None);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("is a directory"), "{}", stderr(&o));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only the config dir");
+}
+
+#[cfg(unix)]
+#[test]
+fn dump_to_dev_stdout_writes_through_the_pipe() {
+    let db = temp_db("dump-devstdout");
+    assert!(quarry(&[&db], Some(DUMP_SEED)).status.success());
+    let o = quarry(&[&db, "--dump", "/dev/stdout"], None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("CREATE TABLE t"), "{}", stdout(&o));
+}
+
 /// Runs `cmd` in a docker container; `None` when docker or the container isn't there.
 fn in_container(container: &str, cmd: &[&str], stdin: &str) -> Option<Output> {
     let mut child = Command::new("docker")

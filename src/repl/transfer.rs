@@ -48,8 +48,9 @@ impl Session {
         let to_stdout = a.path.as_deref() == Some("-");
         let dest = (!to_stdout).then(|| PathBuf::from(a.path.clone().unwrap_or_else(|| self.default_dump_name())));
         let mut file = None;
+        let mut stdout = to_stdout.then(|| io::BufWriter::with_capacity(CHUNK, io::stdout()));
         if let Some(dest) = &dest {
-            if dest.exists() && !a.overwrite && !self.confirm_overwrite(dest) {
+            if dest.is_file() && !a.overwrite && !self.confirm_overwrite(dest) {
                 self.transfer_fail(&format!("{} already exists (use -o to overwrite it)", dest.display()));
                 return false;
             }
@@ -86,10 +87,9 @@ impl Session {
                         crate::dump::dump(spec, &mut out, &opts, &mut on).await
                     }
                     None => {
-                        let mut out = Tally { inner: io::stdout(), bytes: bytes.clone() };
-                        let r = crate::dump::dump(spec, &mut out, &opts, &mut on).await;
-                        let _ = out.flush();
-                        r
+                        let inner = stdout.as_mut().expect("stdout when there is no file");
+                        let mut out = Tally { inner, bytes: bytes.clone() };
+                        crate::dump::dump(spec, &mut out, &opts, &mut on).await
                     }
                 }
             };
@@ -98,7 +98,7 @@ impl Session {
                 _ = tokio::signal::ctrl_c() => None,
             }
         });
-        let ended = match result {
+        let mut ended = match result {
             None => Ended::Cancelled,
             Some(Err(e)) => Ended::Failed { message: e.message, code: e.code },
             Some(Ok(summary)) => {
@@ -109,6 +109,25 @@ impl Session {
                 }
             }
         };
+        if let Some(mut w) = stdout {
+            let reason = match &ended {
+                Ended::Done(_) => None,
+                Ended::Cancelled => Some("cancelled"),
+                Ended::Failed { message, .. } => Some(message.as_str()),
+            };
+            match reason {
+                // A script piped onward must show it is incomplete even where the exit status is lost.
+                Some(reason) => {
+                    let _ = write!(w, "\n-- quarry dump FAILED: {}\n", reason.replace(['\r', '\n'], " "));
+                    let _ = w.flush();
+                }
+                None => {
+                    if let Err(e) = w.flush() {
+                        ended = Ended::Failed { message: format!("write failed: {e}"), code: None };
+                    }
+                }
+            }
+        }
         view.update(|p| p.bytes = bytes.load(Ordering::Relaxed));
         let kept = match &dest {
             Some(d) if d.exists() => "The existing file was left as it was.",
