@@ -427,7 +427,17 @@ impl MyConn {
     }
 
     pub async fn execute(&mut self, sql: &str, tx: &mpsc::Sender<ExecEvent>) -> DbResult<()> {
-        let res = self.run(sql, tx).await;
+        self.execute_query(sql, sql, tx).await
+    }
+
+    /// Executes one statement sent as exactly these bytes (mysqldump writes binary columns raw).
+    pub async fn execute_raw(&mut self, sql: &[u8], tx: &mpsc::Sender<ExecEvent>) -> DbResult<()> {
+        let text = String::from_utf8_lossy(sql);
+        self.execute_query(sql, &text, tx).await
+    }
+
+    async fn execute_query<Q: AsQuery>(&mut self, query: Q, sql: &str, tx: &mpsc::Sender<ExecEvent>) -> DbResult<()> {
+        let res = self.run(query, tx).await;
         self.in_tx = match self.conn.last_ok_packet() {
             Some(ok) => ok.status_flags().contains(StatusFlags::SERVER_STATUS_IN_TRANS),
             None => match classify::transaction_effect(sql, B) {
@@ -450,9 +460,9 @@ impl MyConn {
         DbError::new(ErrorKind::Cancelled, "canceled: result consumer went away")
     }
 
-    async fn run(&mut self, sql: &str, tx: &mpsc::Sender<ExecEvent>) -> DbResult<()> {
+    async fn run<Q: AsQuery>(&mut self, query: Q, tx: &mpsc::Sender<ExecEvent>) -> DbResult<()> {
         let cancel = self.canceller();
-        let mut qr = self.conn.query_iter(sql).await.map_err(my_err)?;
+        let mut qr = self.conn.query_iter(query).await.map_err(my_err)?;
         let mut had_rows = false;
         let mut total = 0u64;
         loop {

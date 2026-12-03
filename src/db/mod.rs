@@ -463,6 +463,14 @@ impl Connection {
         dispatch!(self, c => c.execute(sql, tx).await)
     }
 
+    /// Executes one statement given as bytes that aren't valid UTF-8; only MySQL takes them.
+    pub async fn execute_raw(&mut self, sql: &[u8], tx: &mpsc::Sender<ExecEvent>) -> DbResult<()> {
+        match self {
+            Connection::MySql(c) => c.execute_raw(sql, tx).await,
+            other => Err(DbError::query(format!("{} needs SQL in valid UTF-8", other.backend()))),
+        }
+    }
+
     /// Executes one statement and collects everything. For metadata / small queries.
     pub async fn query(&mut self, sql: &str) -> DbResult<ResultSet> {
         let (tx, mut rx) = mpsc::channel(64);
