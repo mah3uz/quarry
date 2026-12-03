@@ -259,6 +259,7 @@ pub const PANE_ACTIONS: &[PaneAction] = &[
     pane("explorer_filter", Scope::Explorer, "Filter the tree", &["/"]),
     pane("explorer_export", Scope::Explorer, "Export the table to a file", &["e"]),
     pane("explorer_dump", Scope::Explorer, "Dump the database (or the selected table) to an SQL file", &["D"]),
+    pane("explorer_import", Scope::Explorer, "Import an SQL file into the database", &["I"]),
     pane("explorer_reload", Scope::Explorer, "Reload the schema", &["r", "f5"]),
     pane("explorer_new_connection", Scope::Explorer, "New connection", &["n"]),
     pane("explorer_disconnect", Scope::Explorer, "Disconnect", &["ctrl+x"]),
@@ -317,7 +318,8 @@ actions! {
     Themes, "themes", "Global", "Switch theme (live preview)", ["ctrl+y"];
     History, "history", "Global", "Query history", ["ctrl+r"];
     Dump, "dump", "Global", "Dump the database to an SQL file", ["alt+d"];
-    CancelJob, "cancel_job", "Global", "Cancel the running export or dump", ["alt+k"];
+    Import, "import", "Global", "Import an SQL file into the database", ["alt+i"];
+    CancelJob, "cancel_job", "Global", "Cancel the running export, dump or import", ["alt+k"];
     Quit, "quit", "Global", "Quit", ["ctrl+q"];
     RunStatement, "run_statement", "Query", "Run the statement under the cursor, or the selection", ["ctrl+enter", "alt+enter", "ctrl+e"];
     RunAll, "run_all", "Query", "Run everything in the editor", ["f5", "ctrl+shift+enter"];

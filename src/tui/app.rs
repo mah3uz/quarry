@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use tokio::runtime::Handle;
 
 use super::dialogs::{Confirm, ConnectEvent, ConnectForm, DialogResult, HelpRow, HelpView, Prompt, TextView};
+use super::import::{ImportForm, ImportSubmit};
 use super::jobs::{Job, JobEvent, JobSpec, Work};
 use super::keymap::{Action, Keymap, PANE_ACTIONS, Scope as KeyScope};
 use super::palette::{Item, Palette, PaletteEvent};
@@ -127,6 +128,7 @@ pub enum Command {
     Refresh,
     Export,
     Dump,
+    Import,
     CancelJob,
     Copy(TableFormat),
     SaveFavorite,
@@ -170,6 +172,7 @@ pub enum Overlay {
     Text(TextView),
     Connect(ConnectForm),
     Transfer(TransferForm),
+    Import(ImportForm),
 }
 
 pub struct CompletionPopup {
@@ -220,9 +223,11 @@ pub struct App {
     pub spinner: usize,
     pub favorites: special::favorites::Favorites,
     pub keymap: Keymap,
-    /// The export or dump running in the background; one at a time.
+    /// The export, dump or import running in the background; one at a time.
     pub job: Option<Job>,
     next_job: u64,
+    /// The file last imported, offered again (after a dry run, say).
+    import_path: String,
     quit: bool,
     dragging: Option<Drag>,
     next_id: u64,
@@ -248,6 +253,7 @@ impl App {
             keymap,
             job: None,
             next_job: 0,
+            import_path: String::new(),
             rt,
             theme: theme.adapted(depth),
             depth,
@@ -310,6 +316,7 @@ impl App {
         self.tabs.iter().any(|t| t.is_busy())
             || !self.toasts.is_empty()
             || self.job.is_some()
+            || matches!(&self.overlay, Some(Overlay::Import(f)) if f.busy())
             || self.conns.iter().flatten().any(|c| c.loading_catalog)
             || !self.pending_connects.is_empty()
             || self.tabs.iter().any(|t| matches!(&t.kind, TabKind::Activity(a) if !a.paused))
@@ -869,6 +876,17 @@ impl App {
 
     pub fn tick(&mut self) {
         self.spinner = self.spinner.wrapping_add(1);
+        if let Some(Overlay::Import(form)) = &mut self.overlay
+            && let Some(job) = form.due()
+        {
+            let tx = self.tx.clone();
+            self.rt.spawn_blocking(move || {
+                let result = super::import::detect(&job);
+                if !job.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = tx.send(super::Event::App(AppEvent::ImportScan { generation: job.generation, result: Box::new(result) }));
+                }
+            });
+        }
         self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(4));
         // not only on quit, so a closed terminal or a crash loses a few seconds of typing at most
         if self.remembered_at.elapsed() >= Duration::from_secs(5) {
@@ -918,6 +936,7 @@ impl App {
             }
             Some(Overlay::Connect(form)) => form.handle_paste(text),
             Some(Overlay::Transfer(form)) => form.handle_paste(text),
+            Some(Overlay::Import(form)) => form.handle_paste(text),
             Some(Overlay::Confirm(_) | Overlay::Text(_)) => {}
             None => match self.focus {
                 Focus::Sidebar => self.sidebar.handle_paste(text),
@@ -955,6 +974,11 @@ impl App {
             AppEvent::Db { conn, tag, reply } => self.on_reply(conn, tag, reply),
             AppEvent::Llm { tab, result } => self.on_llm(tab, result),
             AppEvent::Job { id, event } => self.on_job(id, event),
+            AppEvent::ImportScan { generation, result } => {
+                if let Some(Overlay::Import(form)) = &mut self.overlay {
+                    form.detected(generation, *result);
+                }
+            }
         }
     }
 
@@ -1639,6 +1663,7 @@ impl App {
             Some(Action::Themes) => Command::Themes,
             Some(Action::History) => Command::History,
             Some(Action::Dump) => Command::Dump,
+            Some(Action::Import) => Command::Import,
             Some(Action::CancelJob) if self.job.is_some() => Command::CancelJob,
             Some(Action::Quit) => Command::Quit,
             Some(Action::NextPane) => {
@@ -2478,6 +2503,17 @@ impl App {
                 DialogResult::Close => self.overlay = None,
                 DialogResult::None => {}
             },
+            Overlay::Import(form) => match form.handle_key(key) {
+                DialogResult::Emit(submit) => {
+                    self.overlay = None;
+                    self.start_import(submit);
+                }
+                DialogResult::Close => {
+                    self.import_path = form.path.value();
+                    self.overlay = None;
+                }
+                DialogResult::None => {}
+            },
         }
     }
 
@@ -2613,7 +2649,8 @@ impl App {
         let Some(job) = &self.job else { return false };
         let what = match job.progress.kind {
             crate::progress::TransferKind::Dump => "A dump",
-            _ => "An export",
+            crate::progress::TransferKind::Import => "An import",
+            crate::progress::TransferKind::Export => "An export",
         };
         let key = self.keymap.short(Action::CancelJob);
         self.toast(Level::Info, format!("{what} is running · {key} cancels it"));
@@ -2782,11 +2819,47 @@ impl App {
         match event {
             JobEvent::Progress(p) => job.update(p),
             JobEvent::Done { outcome, size } => {
+                let (dry_run, refresh) = (job.dry_run, job.refresh);
                 self.job = None;
-                let (level, text) = super::jobs::notice(&outcome, size);
+                let (level, text) = if dry_run { super::jobs::dry_run_notice(&outcome) } else { super::jobs::notice(&outcome, size) };
                 self.toast(level, text);
+                if let Some(conn) = refresh.filter(|c| self.conn(*c).is_some()) {
+                    self.load_catalog(conn);
+                }
             }
         }
+    }
+
+    /// `database` is another PostgreSQL database, or a MySQL database from `scope`, to import into.
+    fn open_import(&mut self, conn: ConnId, scope: Option<Scope>, database: Option<String>) {
+        if self.job_running() {
+            return;
+        }
+        let Some(c) = self.conn(conn) else { return };
+        let backend = c.backend();
+        let mut spec = c.spec.clone();
+        if backend == Backend::Sqlite && spec.path.as_deref().is_none_or(|p| p.as_os_str().is_empty() || p.as_os_str() == ":memory:") {
+            return self.toast(Level::Warning, "An in-memory database can't be written from a second connection");
+        }
+        spec.database = match (backend, scope) {
+            (Backend::Sqlite, _) => spec.database,
+            (Backend::MySql, Some(Scope::Database(db))) => Some(db),
+            _ => database.or_else(|| c.info.database.clone()).or(spec.database),
+        };
+        let confirm = !self.config.main.destructive_warning.is_empty();
+        let form = ImportForm::new(conn, spec, c.readonly, confirm, &self.import_path);
+        self.overlay = Some(Overlay::Import(form));
+    }
+
+    fn start_import(&mut self, s: ImportSubmit) {
+        self.import_path = s.path.display().to_string();
+        let ddl = s.scan.ddl.is_some() && !s.opts.dry_run;
+        let source = s.path.file_name().map_or_else(|| s.path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let job = JobSpec { work: Work::Import { spec: s.spec, scan: s.scan, opts: s.opts }, path: s.path, source, rows_estimate: None };
+        self.next_job += 1;
+        let mut job = Job::start(&self.rt, self.tx.clone(), self.next_job, job);
+        job.refresh = ddl.then_some(s.conn);
+        self.job = Some(job);
     }
 
     // ---------------------------------------------------------------- commands
@@ -2825,7 +2898,8 @@ impl App {
         add("Refresh schema", "r in explorer", Command::Refresh);
         add("Export to a file…", &key(Action::Export), Command::Export);
         add("Dump the database…", &key(Action::Dump), Command::Dump);
-        add("Cancel the export or dump", &key(Action::CancelJob), Command::CancelJob);
+        add("Import an SQL file…", &key(Action::Import), Command::Import);
+        add("Cancel the export, dump or import", &key(Action::CancelJob), Command::CancelJob);
         add("Copy results as CSV", "", Command::Copy(TableFormat::Csv));
         add("Copy results as JSON", "", Command::Copy(TableFormat::Json));
         add("Copy results as Markdown", "", Command::Copy(TableFormat::Markdown));
@@ -2980,10 +3054,25 @@ impl App {
                     None => self.toast(Level::Warning, "No connection"),
                 },
             },
+            Command::Import => match self.sidebar.console_target() {
+                Some(sidebar::Action::NewConsole { conn, scope, database }) if self.focus == Focus::Sidebar => {
+                    self.open_import(conn, scope, database)
+                }
+                _ => match self.active_conn_id() {
+                    Some(conn) => {
+                        let scope = match self.active_tab().map(|t| &t.kind) {
+                            Some(TabKind::Query(q)) => q.scope.clone(),
+                            _ => None,
+                        };
+                        self.open_import(conn, scope, None)
+                    }
+                    None => self.toast(Level::Warning, "No connection"),
+                },
+            },
             Command::CancelJob => match &mut self.job {
                 Some(job) if !job.cancelling => job.cancel(),
                 Some(_) => {}
-                None => self.toast(Level::Info, "No export or dump is running"),
+                None => self.toast(Level::Info, "No export, dump or import is running"),
             },
             Command::Copy(format) => {
                 let Some(tab) = self.tabs.get(self.active) else { return };
@@ -3219,6 +3308,7 @@ impl App {
             Action::NewConsole { conn, scope, database } => self.open_console(conn, scope, database),
             Action::Export { conn, schema, name } => self.open_table_export(conn, schema, name, None),
             Action::Dump { conn, scope, database, table } => self.open_dump(conn, scope, database, table),
+            Action::Import { conn, scope, database } => self.open_import(conn, scope, database),
             Action::Disconnect(conn) => {
                 self.remember_tabs();
                 self.sidebar.remove_connection(conn);
@@ -3407,6 +3497,9 @@ impl App {
                     return self.on_overlay_key(key(KeyCode::Esc));
                 }
                 let picked = match &mut self.overlay {
+                    Some(Overlay::Import(form)) if form.dry_run_at(m.column, m.row) => {
+                        return self.on_overlay_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+                    }
                     Some(Overlay::Connect(form)) => {
                         let ev = form.handle_mouse(m);
                         return self.on_connect_event(ev);

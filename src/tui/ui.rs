@@ -865,6 +865,7 @@ fn draw_toasts(buf: &mut Buffer, screen: Rect, app: &App, theme: &Theme) {
 }
 
 fn draw_overlay(buf: &mut Buffer, screen: Rect, app: &mut App, theme: &Theme) -> Option<(u16, u16)> {
+    let spinner = app.spinner();
     let overlay = app.overlay.as_mut()?;
     dim(buf, screen);
     let (layout, cursor) = match overlay {
@@ -882,6 +883,7 @@ fn draw_overlay(buf: &mut Buffer, screen: Rect, app: &mut App, theme: &Theme) ->
         Overlay::Text(t) => (t.render(screen, buf, theme), None),
         Overlay::Connect(c) => c.render(screen, buf, theme),
         Overlay::Transfer(t) => t.render(screen, buf, theme),
+        Overlay::Import(f) => f.render(screen, buf, theme, spinner),
     };
     app.areas.modal = layout;
     cursor
