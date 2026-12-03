@@ -824,10 +824,10 @@ fn dump_into_a_directory_fails_before_dumping() {
     let dir = test_dir("dump-dir");
     let o = quarry(&[&db], Some(&format!("\\dump -o {} nope\n", dir.display())));
     let err = stderr(&o);
-    assert!(err.contains("is a directory") && !err.contains("no such table"), "refused before the dump ran: {err}");
+    assert!(err.to_lowercase().contains("is a directory") && !err.contains("no such table"), "refused before the dump ran: {err}");
     let o = quarry(&[&db, "--dump", dir.to_str().unwrap()], None);
     assert!(!o.status.success());
-    assert!(stderr(&o).contains("is a directory"), "{}", stderr(&o));
+    assert!(stderr(&o).to_lowercase().contains("is a directory"), "{}", stderr(&o));
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only the config dir");
 }
 
