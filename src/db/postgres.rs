@@ -636,7 +636,7 @@ impl PgConn {
         Ok(())
     }
 
-    async fn rows(&self, sql: &str, params: &[(&(dyn ToSql + Sync), Type)]) -> DbResult<Vec<tokio_postgres::Row>> {
+    pub(crate) async fn rows(&self, sql: &str, params: &[(&(dyn ToSql + Sync), Type)]) -> DbResult<Vec<tokio_postgres::Row>> {
         self.client.query_typed(sql, params).await.map_err(pg_err)
     }
 
