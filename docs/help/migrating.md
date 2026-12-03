@@ -19,6 +19,9 @@ carry over.
     `rehash`, `system`, `prompt`.
   - litecli's dot commands: `.tables`, `.schema`, `.indexes`, `.databases`, `.mode`, `.read`,
     `.open`, `.load`, `.once`, `.output`.
+  - psql's `\copy` and `\set ON_ERROR_STOP` (Postgres), and `\ir`.
+  - `source` and `.read` also load `.gz`, `.zst` and `.tar` dumps, in a transaction where the
+    database allows one. `\dump` (or `--dump`) writes a dump like `mysqldump` or sqlite3's `.dump`.
 - **Output:** `\x`, `\G`, `\T` (with the tabulate-style names `fancy_grid`, `grid`, `github`, `psql`),
   and the `less -SRXF` pager.
 - **Favourites:** `\f`, `\fs`, `\fd` with `$1` and `$*` placeholders, and `\n`, `\ns`, `\nd` as

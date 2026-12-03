@@ -53,10 +53,10 @@ Then:
 | To | Read |
 |---|---|
 | Connect with URLs, flags, saved connections, `~/.pgpass`, TLS or SSH | [Connecting](https://quarry.asmechanics.com/guides/connecting) |
-| Use the REPL: completion, special commands, output | [Using the REPL](https://quarry.asmechanics.com/guides/repl) |
-| Use the TUI: explorer, editor, results, consoles, mouse | [Using the TUI](https://quarry.asmechanics.com/guides/tui) |
+| Use the REPL: completion, special commands, `\copy`, `\dump`, output | [Using the REPL](https://quarry.asmechanics.com/guides/repl) |
+| Use the TUI: explorer, editor, results, consoles, import, export and dump, mouse | [Using the TUI](https://quarry.asmechanics.com/guides/tui) |
 | Browse and edit table data | [Browsing and editing tables](https://quarry.asmechanics.com/guides/editing-data) |
-| Script it: CSV, JSON, exit codes | [Scripts, exports and pipes](https://quarry.asmechanics.com/guides/scripting) |
+| Script it: CSV, JSON, exit codes; load and write dumps, compressed or not | [Scripts, exports and pipes](https://quarry.asmechanics.com/guides/scripting) |
 | Ask a model to write SQL (`\llm`) | [Asking a model for SQL](https://quarry.asmechanics.com/guides/ai) |
 | Change keys, or edit with vim keys | [Key bindings and vim mode](https://quarry.asmechanics.com/advanced/keybindings) |
 | Pick or make a theme | [Themes](https://quarry.asmechanics.com/advanced/themes) |

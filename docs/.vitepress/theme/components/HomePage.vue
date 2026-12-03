@@ -353,7 +353,9 @@ const features = [
           <h2>And script it</h2>
           <p>
             The same binary runs SQL from <code>-e</code>, a file or a pipe, and prints CSV, JSON, TSV or
-            Markdown. Exit codes tell your scripts when something failed.
+            Markdown. Exit codes tell your scripts when something failed. It loads <code>pg_dump</code>,
+            <code>mysqldump</code> and <code>sqlite3</code> dumps, gzip or zstd, in one transaction where the database
+            allows it, and writes dumps of its own.
           </p>
           <a :href="withBase('/guides/scripting')">Scripts, exports and pipes</a>
         </div>

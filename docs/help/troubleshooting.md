@@ -108,6 +108,29 @@ for result tables.
 Your terminal may not report 24-bit colour. Try `COLORTERM=truecolor quarry …`, or the `ansi`
 theme, which uses your terminal's own palette.
 
+## Importing and dumping
+
+**`is a pg_dump custom-format archive; restore it with pg_restore`**
+
+`pg_dump -Fc` writes a binary archive, not SQL. Load it with `pg_restore -d dbname file`, or make a
+SQL file with `pg_restore -f out.sql file` and import that.
+
+**`line N is not valid UTF-8; convert the file first`**
+
+quarry reads SQL files as UTF-8. Convert the file, for example
+`iconv -f latin1 -t utf-8 old.sql > new.sql`, and import that.
+
+**A MySQL import failed, but some tables are there**
+
+MySQL can't roll back `CREATE`, `ALTER` or `DROP`. quarry lists what was created; drop it, or fix the
+statement and resume with `--from-line N`. See [Importing dumps](/guides/scripting#importing-dumps).
+
+**`is nearly full after copying …` when piping a script**
+
+quarry first copies piped input to a temporary file in `$TMPDIR`, which is often RAM-backed. Run the
+file with `-f FILE`, point `TMPDIR` at a bigger disk, or pass `--no-transaction` to stream it without
+the copy.
+
 ## The TUI
 
 **<kbd>Ctrl</kbd>+<kbd>Y</kbd> undoes my undo instead of opening themes**

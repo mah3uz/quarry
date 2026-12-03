@@ -38,7 +38,7 @@ ignored; quarry does not substitute `:name`.
 
 Results of statements that return rows (a `SELECT` in the script) are printed as they are for `-e`.
 Other statements run silently, and the script ends with one summary line: statements, rows, how it
-was committed. Without a terminal on stderr, a script that succeeds prints no summary.
+was committed. Without a terminal on stderr, a script that succeeds prints no summary (`--dry-run` and failures always do).
 
 ## Importing dumps
 
@@ -95,7 +95,8 @@ before line `N`.
 
 In the REPL, `\i` takes the same options before the file name (`\i -1 --dry-run dump.sql.gz`),
 shows a progress bar, and asks once before a file with destructive statements, listing the first
-few. Ctrl-C cancels the running statement and rolls back.
+few. Ctrl-C cancels the running statement and rolls back. Unlike `-f`, a `SELECT` in a file run with `\i` at
+the prompt stops at `row_limit` rows and says so.
 
 ## Output
 
@@ -159,13 +160,7 @@ You don't need a separate command to save results from an interactive session:
 | `tee out.txt` | Copies **every** result to a file until `notee`. Appends by default; `tee -o` overwrites. |
 | `\| wc -l` | Pipes the next result into a shell command |
 
-Files written by quarry are readable only by you (mode 600).
-
-::: warning
-In an interactive session, `\export` still asks before fetching more than `row_limit` rows, and
-answering no truncates the export. For very large exports, run the query from a script with `-F`,
-or set `row_limit = 0` to turn the question off.
-:::
+Files written by quarry are readable only by you (mode 600). `\export` is never cut at `row_limit`.
 
 In the TUI, <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>Alt</kbd>+<kbd>D</kbd> and <kbd>Alt</kbd>+<kbd>I</kbd> open dialogs for export, dump and import that run in the
 background: see [Import, export and dump](/guides/tui#import-export-and-dump).

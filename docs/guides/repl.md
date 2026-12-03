@@ -157,7 +157,12 @@ written instead, and `\e file.sql` to edit a file.
 | `\| command` | The next result is piped to a shell command, e.g. `\| wc -l` |
 | `tee file` | Every result also goes to `file` until `notee` (`-o` overwrites instead of appending) |
 | `\export csv file query` | The complete result of `query`, written to `file` in any format |
+| `\dump [file]` | A SQL script of the database; `.gz` and `.zst` compress |
+| `\copy` | Postgres: a table or query to or from a file, as in psql |
 | `query \clip` | The query text is copied to the clipboard |
+
+`\i file` goes the other way: it loads a SQL file, compressed or not. See
+[Importing dumps](/guides/scripting#importing-dumps).
 
 ## Switching to the TUI
 

@@ -44,7 +44,10 @@ statements inside `WITH … DELETE` and `EXPLAIN ANALYZE DELETE`.
 
 ::: warning
 The REPL only asks when you're typing at a terminal. **Scripts (`-e`, `-f`, piped input) never
-ask**, so review what a script will do before you run it against real data.
+ask**, so review what a script will do before you run it against real data. `\i` at the prompt is
+the exception: it lists the destructive statements in the file and asks once. A file run in one
+transaction (the default on PostgreSQL and SQLite) is rolled back if it fails, and `--dry-run` shows
+what it holds first.
 :::
 
 In the REPL, answering no skips just that statement; later statements in the same input still run.

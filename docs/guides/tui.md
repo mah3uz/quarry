@@ -125,8 +125,8 @@ rows (the Messages tab says so).
 | <kbd>&lt;</kbd> <kbd>&gt;</kbd> <kbd>=</kbd> | Narrow, widen or auto-fit the column |
 | <kbd>Ctrl</kbd>+<kbd>X</kbd> | Export to a file |
 
-**Export** writes the rows in the grid to a file, choosing the format from the extension: `.csv`,
-`.tsv`, `.json`, `.jsonl`, `.md`, `.html`, `.sql` (INSERT statements) or `.txt`.
+**Export** runs the query again into a file, so it writes every row, not only the ones in the grid. It
+opens the [Export dialog](#export).
 
 The palette also has **Copy results as CSV / JSON / Markdown / SQL INSERT**, which copy the whole
 result to the clipboard. <kbd>y</kbd> and <kbd>Y</kbd> copy just the selection.
@@ -142,6 +142,7 @@ result to the clipboard. <kbd>y</kbd> and <kbd>Y</kbd> copy just the selection.
 | <kbd>i</kbd> | Insert the name into the editor |
 | <kbd>g</kbd> then <kbd>s</kbd> <kbd>i</kbd> <kbd>u</kbd> <kbd>d</kbd> <kbd>c</kbd> <kbd>x</kbd> <kbd>n</kbd> | Write a SELECT, INSERT, UPDATE, DELETE, CREATE, DROP or COUNT for this table into an editor. Nothing runs until you run it. |
 | <kbd>/</kbd> | Filter the tree |
+| <kbd>e</kbd> / <kbd>D</kbd> / <kbd>I</kbd> | [Export the table, dump, import](#import-export-and-dump) |
 | <kbd>r</kbd> | Reload the schema |
 | <kbd>n</kbd> | Open Connections |
 
@@ -215,8 +216,8 @@ once before replacing it.
 
 ### Export
 
-<kbd>Ctrl</kbd>+<kbd>X</kbd> opens the Export dialog. It no longer writes what the grid shows: it
-runs the table or the query again into the file, so you get every row, not just the loaded page.
+<kbd>Ctrl</kbd>+<kbd>X</kbd> opens the Export dialog. It runs the table or the query again into the
+file, so you get every row, not just the loaded page.
 A query that changes data can't be exported.
 
 - **Format:** CSV, TSV, JSON, JSONL or SQL INSERT. Changing it changes the file's extension.
