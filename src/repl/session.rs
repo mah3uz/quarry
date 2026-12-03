@@ -717,7 +717,12 @@ impl Session {
             }
             Special::ReadOnly(v) => self.set_readonly(v.unwrap_or(!self.readonly)),
             Special::Export { format, path, query } => self.export(format, &path, &query),
-            Special::Dump(a) => drop(self.dump_cmd(&a)),
+            Special::Dump(a) => {
+                if self.conn.in_transaction() {
+                    eprintln!("{}", p.warning("The dump reads on its own connection: it sees committed data only, not this transaction's changes."));
+                }
+                let _ = self.dump_cmd(&a);
+            }
             Special::Copy(a) => self.copy_cmd(&a),
             Special::LoadExtension { path } => match self.rt.block_on(self.conn.load_extension(&path)) {
                 Ok(()) => self.msg(&p.muted(&format!("Loaded {path}."))),

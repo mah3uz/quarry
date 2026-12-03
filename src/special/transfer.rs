@@ -90,6 +90,7 @@ pub fn parse_copy(args: &str) -> Result<CopyArgs, String> {
         (false, "stdin" | "pstdin" | "stdout" | "pstdout") => {
             return Err("stdin goes with FROM and stdout with TO".into());
         }
+        (false, "program") => return Err("\\copy … program is not supported".into()),
         _ => CopyFile::Path(expand_tilde(&word.text).to_string_lossy().into_owned()),
     };
     Ok(CopyArgs { target: target.to_string(), direction, file, options: options.trim().to_string() })
@@ -133,7 +134,7 @@ fn find_direction(s: &str) -> Option<(usize, CopyDirection, usize)> {
             (None, '\'' | '"') => quote = Some(c),
             (None, '(') => depth += 1,
             (None, ')') => depth = depth.saturating_sub(1),
-            (None, _) if depth == 0 && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
+            (None, _) if depth == 0 && (i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b')' | b'"')) => {
                 for (word, direction) in [("from", CopyDirection::From), ("to", CopyDirection::To)] {
                     let end = i + word.len();
                     if s.get(i..end).is_some_and(|w| w.eq_ignore_ascii_case(word))
@@ -189,6 +190,20 @@ mod tests {
     fn a_word_that_only_starts_with_to_is_not_split() {
         assert_eq!(copy("\"to\" from 'f'").target, "\"to\"");
         assert_eq!(copy("tofu from 'f'").target, "tofu");
+    }
+
+    #[test]
+    fn copy_reads_file_names_and_keywords_as_psql_does() {
+        assert_eq!(copy("t from 'it''s a file.csv'").file, CopyFile::Path("it's a file.csv".into()));
+        assert_eq!(copy("t from 'a;b' with (format csv);").options, "with (format csv)");
+        let c = copy("\"a (b)\"(x, \"y z\")from'f' csv header");
+        assert_eq!((c.target.as_str(), c.file, c.options.as_str()), ("\"a (b)\"(x, \"y z\")", CopyFile::Path("f".into()), "csv header"));
+        assert_eq!(copy("(select 1)to stdout").direction, CopyDirection::To);
+        assert_eq!(copy("\"t\"from 'f'").target, "\"t\"");
+        assert_eq!(copy("t from 'program'").file, CopyFile::Path("program".into()));
+        let e = parse_copy("t from program 'gunzip < x.gz'").unwrap_err();
+        assert!(e.contains("program is not supported"), "{e}");
+        assert!(parse_copy("t to PROGRAM 'cat'").is_err());
     }
 
     #[test]

@@ -1131,3 +1131,164 @@ fn an_included_script_that_commits_is_not_reported_as_nothing_changed() {
     let o = quarry(&[&db, "-e", "select string_agg(a::text, ',' order by a) as v from nest"], None);
     assert_eq!(stdout(&o), "v\n1,2\n");
 }
+
+#[test]
+fn dump_inside_a_transaction_says_it_sees_committed_data_only() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    let admin = with_database(&url, "postgres");
+    let name = format!("quarry_test_copy_dumptx{}", std::process::id());
+    fresh_databases(&admin, &[&name]);
+    let db = with_database(&url, &name);
+    let file = test_dir("copy-dumptx").join("d.sql");
+    let dump = format!("\\dump {} -o", file.display());
+    let o = quarry(&[&db, "-e", "create table t (a int)", "-e", "begin", "-e", "insert into t values (1)", "-e", &dump], None);
+    let outside = quarry(&[&db, "-e", &dump], None);
+    drop_databases(&admin, &[&name]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("committed data only"), "the uncommitted row is missing from the dump: {}", stderr(&o));
+    assert!(!stderr(&outside).contains("committed data only"), "{}", stderr(&outside));
+}
+
+/// COPY FROM refusals that come after the server asked for data cost the connection, so they are caught
+/// first; an INSERT-only role, common for ingest, must not be refused for lacking SELECT.
+#[test]
+fn copy_from_is_checked_as_the_server_checks_it_and_the_session_survives() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    let admin = with_database(&url, "postgres");
+    let pid = std::process::id();
+    let (name, role) = (format!("quarry_test_copy_check{pid}"), format!("quarry_test_ingest{pid}"));
+    fresh_databases(&admin, &[&name]);
+    quarry(&[&admin, "-e", &format!("drop role if exists {role}"), "-e", &format!("create role {role} login")], None);
+    let db = with_database(&url, &name);
+    let dir = test_dir("copy-check");
+    let input = dir.join("in.tsv");
+    std::fs::write(&input, "1\tx\n2\ty\n").unwrap();
+    let f = input.display();
+    let setup = [
+        "create table t (a int, b text, g int generated always as (a * 2) stored)".to_string(),
+        "create view v as select a, b from t".into(),
+        "create table r (a int, b text)".into(),
+        "alter table r enable row level security".into(),
+        format!("grant insert on t, r to {role}"),
+    ];
+    let setup: Vec<&str> = setup.iter().flat_map(|s| ["-e", s.as_str()]).collect();
+    let o = quarry(&[&[db.as_str()][..], &setup].concat(), None);
+    assert!(o.status.success(), "{}", stderr(&o));
+
+    let script = format!(
+        "begin;\ninsert into t (a) values (100);\n\\copy v from '{f}'\n\\copy t (a, \"nope\") from '{f}'\n\\copy t (g) from '{f}'\n\
+         \\copy t (a, A) from '{f}'\nselect count(*) as kept from t;\ncommit;\n"
+    );
+    let o = quarry(&[&db, "--continue-on-error"], Some(&script));
+    let (out, err) = (stdout(&o), stderr(&o));
+    let ingest = db.replacen("postgres@", &format!("{role}@"), 1);
+    let as_ingest = quarry(&[&ingest, "-e", &format!("\\copy t (a, b) from '{f}'"), "-e", &format!("\\copy r from '{f}'")], None);
+    let rows = tsv(&db, "select count(*) from t");
+
+    let failed = quarry(
+        &[&db, "--continue-on-error"],
+        Some(&format!(
+            "begin;\ninsert into t (a) values (5);\n\\copy t (a, b) from '{f}' with (format bogus)\ninsert into t (a) values (6);\nrollback;\nselect 'alive' as s;\n"
+        )),
+    );
+    let lost = tsv(&db, "select count(*) from t where a in (5, 6)");
+    drop_databases(&admin, &[&name]);
+    quarry(&[&admin, "-e", &format!("drop role if exists {role}")], None);
+
+    for refusal in ["cannot copy to view \"v\"", "column \"nope\" of relation \"t\" does not exist", "column \"g\" is a generated column", "column \"a\" specified more than once"] {
+        assert!(err.contains(refusal), "{refusal}: {err}");
+    }
+    assert!(!err.contains("reconnected"), "refused before COPY started: {err}");
+    assert!(out.contains("kept\n1\n"), "the transaction went on: {out} {err}");
+    let ingest_err = stderr(&as_ingest);
+    assert!(!ingest_err.contains("permission denied"), "INSERT is all COPY FROM needs: {ingest_err}");
+    assert!(ingest_err.contains("row-level security"), "{ingest_err}");
+    assert_eq!(rows, "count\n3\n", "the transaction's row and the ingest role's two: {ingest_err}");
+
+    let (out, err) = (stdout(&failed), stderr(&failed));
+    assert!(err.contains("bogus") && err.contains("reconnected") && err.contains("ROLLBACK"), "{err}");
+    assert!(err.contains("current transaction is aborted"), "the insert meant for the lost transaction must not commit alone: {err}");
+    assert!(!out.contains("alive") && err.contains("every statement after it would fail"), "an aborted transaction stops a --continue-on-error import: {out} {err}");
+    assert_eq!(lost, "count\n0\n");
+}
+
+/// A reader that stops early (here a closed pipe) must not leave the server streaming the rest of the
+/// result ahead of the next command.
+#[test]
+fn copy_to_a_reader_that_goes_away_frees_the_session_at_once() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    let after = test_dir("copy-gone").join("after.txt");
+    let next = format!("\\copy (select 'after') to '{}'", after.display());
+    let started = std::time::Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_quarry"))
+        .args([url.as_str(), "--continue-on-error", "-e", "\\copy (select generate_series(1, 200000000)) to stdout", "-e", &next])
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0u8; 2];
+    std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut first).unwrap();
+    drop(child.stdout.take());
+    let o = child.wait_with_output().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "the next command waited {:?}", started.elapsed());
+    assert_eq!(std::fs::read_to_string(&after).unwrap_or_default(), "after\n", "{}", stderr(&o));
+}
+
+/// After Ctrl-C, nothing may go on reading the terminal for the cancelled copy: the next line typed
+/// belongs to the prompt.
+#[cfg(unix)]
+#[test]
+fn copy_from_a_terminal_cancelled_leaves_the_next_line_to_the_prompt() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    if Command::new("tmux").arg("-V").output().is_err() {
+        eprintln!("SKIP: no tmux");
+        return;
+    }
+    let admin = with_database(&url, "postgres");
+    let name = format!("quarry_test_copy_tty{}", std::process::id());
+    fresh_databases(&admin, &[&name]);
+    let db = with_database(&url, &name);
+    assert!(quarry(&[&db, "-e", "create table t (a int)"], None).status.success());
+    let dir = test_dir("copy-tty");
+    let after = dir.join("after.txt");
+    let socket = format!("quarry-test-{}", std::process::id());
+    let tmux = |args: &[&str]| Command::new("tmux").args(["-L", &socket]).args(args).output().unwrap();
+    let run = format!(
+        "env QUARRY_CONFIG_DIR={} QUARRY_DATA_DIR={} NO_COLOR=1 TERM=xterm {} {db}",
+        dir.join("config").display(),
+        dir.join("data").display(),
+        env!("CARGO_BIN_EXE_quarry")
+    );
+    tmux(&["new-session", "-d", "-s", "q", "-x", "150", "-y", "40", &run]);
+    let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    pause(2000);
+    for line in ["\\copy t from stdin", "5", "6", "\\."] {
+        tmux(&["send-keys", "-t", "q", "-l", line]);
+        tmux(&["send-keys", "-t", "q", "Enter"]);
+        pause(500);
+    }
+    tmux(&["send-keys", "-t", "q", "-l", "\\copy t from stdin"]);
+    tmux(&["send-keys", "-t", "q", "Enter"]);
+    pause(1000);
+    tmux(&["send-keys", "-t", "q", "-l", "1"]);
+    tmux(&["send-keys", "-t", "q", "Enter"]);
+    pause(500);
+    tmux(&["send-keys", "-t", "q", "C-c"]);
+    pause(1000);
+    tmux(&["send-keys", "-t", "q", "-l", &format!("\\copy (select 40 + 2) to '{}'", after.display())]);
+    tmux(&["send-keys", "-t", "q", "Enter"]);
+    for _ in 0..50 {
+        if after.exists() {
+            break;
+        }
+        pause(100);
+    }
+    let screen = String::from_utf8_lossy(&tmux(&["capture-pane", "-p", "-t", "q"]).stdout).into_owned();
+    tmux(&["kill-server"]);
+    let rows = tsv(&db, "select count(*) from t");
+    drop_databases(&admin, &[&name]);
+    assert_eq!(std::fs::read_to_string(&after).unwrap_or_default(), "42\n", "the prompt never got the line:\n{screen}");
+    assert_eq!(rows, "count\n2\n", "the typed rows up to \\. and none of the cancelled copy");
+}
