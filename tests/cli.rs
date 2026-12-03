@@ -1154,6 +1154,6 @@ fn copy_to_a_reader_that_goes_away_frees_the_session_at_once() {
     std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut first).unwrap();
     drop(child.stdout.take());
     let o = child.wait_with_output().unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(15), "the next command waited {:?}", started.elapsed());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "the next command waited {:?}", started.elapsed());
     assert_eq!(std::fs::read_to_string(&after).unwrap_or_default(), "after\n", "{}", stderr(&o));
 }
