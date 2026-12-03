@@ -210,6 +210,19 @@ mod tests {
     }
 
     #[test]
+    fn mysqldump_conditional_statements_are_kept() {
+        let src = "/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;\n/*!50001 DROP VIEW IF EXISTS `v`*/;\nselect 1;";
+        assert_eq!(
+            texts(src, Backend::MySql),
+            vec![
+                "/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */",
+                "/*!50001 DROP VIEW IF EXISTS `v`*/",
+                "select 1"
+            ]
+        );
+    }
+
+    #[test]
     fn comment_only_statements_are_dropped() {
         assert_eq!(texts("select 1; -- trailing", Backend::Sqlite), vec!["select 1"]);
     }

@@ -504,7 +504,7 @@ pub fn highlight_spans(line: &str, backend: Backend, theme: &Theme) -> Vec<Span<
                 TokenKind::QuotedIdent => Style::default().fg(theme.quoted_ident),
                 TokenKind::String => Style::default().fg(theme.string),
                 TokenKind::Number => Style::default().fg(theme.number),
-                TokenKind::LineComment | TokenKind::BlockComment => Style::default().fg(theme.comment).add_modifier(Modifier::ITALIC),
+                TokenKind::LineComment | TokenKind::BlockComment | TokenKind::ConditionalComment => Style::default().fg(theme.comment).add_modifier(Modifier::ITALIC),
                 TokenKind::Operator => Style::default().fg(theme.operator),
                 TokenKind::Parameter | TokenKind::Variable => Style::default().fg(theme.parameter),
                 TokenKind::Whitespace => Style::default(),

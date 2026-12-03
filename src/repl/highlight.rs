@@ -52,7 +52,7 @@ fn token_style(line: &str, tokens: &[Token], i: usize, backend: Backend, p: &Pal
         TokenKind::String if t.unterminated => p.fg(th.string).underline(),
         TokenKind::String => p.fg(th.string),
         TokenKind::Number => p.fg(th.number),
-        TokenKind::LineComment | TokenKind::BlockComment => p.fg(th.comment).italic(),
+        TokenKind::LineComment | TokenKind::BlockComment | TokenKind::ConditionalComment => p.fg(th.comment).italic(),
         TokenKind::Operator => p.fg(th.operator),
         TokenKind::Parameter | TokenKind::Variable => p.fg(th.parameter),
         TokenKind::Comma | TokenKind::Dot | TokenKind::Semicolon | TokenKind::LParen | TokenKind::RParen

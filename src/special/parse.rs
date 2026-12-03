@@ -326,7 +326,7 @@ fn parse_backslash(rest: &str, backend: Backend) -> Option<Parsed> {
         },
         "echo" => Special::Echo(raw_args.to_string()),
         "R" | "prompt" => Special::Prompt(prompt_arg(raw_args)),
-        "delimiter" => return Some(delimiter(args)),
+        "delimiter" => return Some(delimiter(raw_args)),
         "theme" => Special::Theme(opt(args)),
         "llm" | "ai" => match opt(raw_args) {
             Some(question) => Special::Llm { question },
@@ -411,7 +411,7 @@ fn parse_word(input: &str, backend: Backend) -> Option<Parsed> {
         "nopager" if bare => Ok(Special::NoPager),
         "status" if bare => Ok(Special::Status),
         "rehash" if bare => Ok(Special::Refresh),
-        "delimiter" => delimiter(args),
+        "delimiter" => delimiter(raw_args),
         "system" => match opt(raw_args) {
             Some(command) => Ok(Special::System { command }),
             None => Err("missing command (usage: system command)".into()),

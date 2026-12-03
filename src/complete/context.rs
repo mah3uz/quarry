@@ -222,7 +222,7 @@ fn region(src: &str, all: &[Token], backend: Backend, cursor: usize) -> (usize, 
 
 fn inside_opaque(t: &Token, cursor: usize) -> bool {
     match t.kind {
-        TokenKind::String | TokenKind::BlockComment => cursor < t.end || t.unterminated,
+        TokenKind::String | TokenKind::BlockComment | TokenKind::ConditionalComment => cursor < t.end || t.unterminated,
         TokenKind::LineComment => true,
         _ => false,
     }

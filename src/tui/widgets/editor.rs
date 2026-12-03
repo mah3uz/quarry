@@ -1191,7 +1191,7 @@ fn token_style(tokens: &[Token], i: usize, text: &str, theme: &Theme, base: Styl
         TokenKind::QuotedIdent => base.fg(theme.quoted_ident),
         TokenKind::String => base.fg(theme.string),
         TokenKind::Number => base.fg(theme.number),
-        TokenKind::LineComment | TokenKind::BlockComment => base.fg(theme.comment).add_modifier(Modifier::ITALIC),
+        TokenKind::LineComment | TokenKind::BlockComment | TokenKind::ConditionalComment => base.fg(theme.comment).add_modifier(Modifier::ITALIC),
         TokenKind::Operator => base.fg(theme.operator),
         TokenKind::Parameter | TokenKind::Variable => base.fg(theme.parameter),
         TokenKind::Comma

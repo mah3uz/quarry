@@ -6,6 +6,8 @@ pub enum TokenKind {
     Whitespace,
     LineComment,
     BlockComment,
+    /// MySQL `/*! … */` and MariaDB `/*M! … */`: the server runs the contents, so it is code.
+    ConditionalComment,
     Keyword,
     DataType,
     Builtin,
@@ -119,8 +121,10 @@ impl<'a> Lexer<'a> {
                 (TokenKind::LineComment, false)
             }
             b'/' if self.peek(1) == b'*' => {
+                let conditional = my && (self.peek(2) == b'!' || (self.peek(2) == b'M' && self.peek(3) == b'!'));
                 let closed = self.block_comment(pg);
-                (TokenKind::BlockComment, !closed)
+                let kind = if conditional { TokenKind::ConditionalComment } else { TokenKind::BlockComment };
+                (kind, !closed)
             }
             b'\'' => {
                 let bs = my;
@@ -453,6 +457,16 @@ mod tests {
         assert_eq!(k[3], (TokenKind::String, "\"str\\\"x\""));
         assert_eq!(k[5], (TokenKind::Variable, "@v"));
         assert_eq!(k[6].0, TokenKind::LineComment);
+    }
+
+    #[test]
+    fn conditional_comments_are_code_on_mysql_only() {
+        let src = "/*!40014 SET FOREIGN_KEY_CHECKS=0 */ /*M!100100 SET x=1 */ /*+ hint */";
+        let k = kinds(src, Backend::MySql);
+        assert_eq!(k[0], (TokenKind::ConditionalComment, "/*!40014 SET FOREIGN_KEY_CHECKS=0 */"));
+        assert_eq!(k[1], (TokenKind::ConditionalComment, "/*M!100100 SET x=1 */"));
+        assert_eq!(k[2].0, TokenKind::BlockComment);
+        assert_eq!(kinds("/*! x */", Backend::Postgres)[0].0, TokenKind::BlockComment);
     }
 
     #[test]

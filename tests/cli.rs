@@ -303,6 +303,29 @@ fn mysql_batch_roundtrip() {
 }
 
 #[test]
+fn mysqldump_scripts_keep_their_conditional_statements() {
+    let Some(url) = server("QUARRY_TEST_MYSQL", "mysql://root@127.0.0.1:3306") else { return };
+    let db = "quarry_test_conditional";
+    let base = url.trim_end_matches('/');
+    quarry(&[&url, "-e", &format!("DROP DATABASE IF EXISTS {db}"), "-e", &format!("CREATE DATABASE {db}")], None);
+    let target = format!("{base}/{db}");
+    // A table that references one created later loads only if FOREIGN_KEY_CHECKS=0 reached the server.
+    let early_fk = "/*!40014 SET FOREIGN_KEY_CHECKS=0 */;\nCREATE TABLE a_child (id int, p int, FOREIGN KEY (p) REFERENCES z_parent(id));\nCREATE TABLE z_parent (id int PRIMARY KEY);\n";
+    let o = quarry(&[&target], Some(early_fk));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let fixture = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dumps/mysql84.sql")).unwrap();
+    let text: String = fixture.split_inclusive(|&b| b == b'\n').filter_map(|l| std::str::from_utf8(l).ok()).collect();
+    let o = quarry(&[&target], Some(&text));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let q = "SELECT (SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE()), \
+             (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()), \
+             (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE())";
+    let o = quarry(&[&target, "-F", "csv", "-e", q], None);
+    assert_eq!(stdout(&o).lines().nth(1), Some("1,1,1"), "view, trigger and procedure are created");
+    quarry(&[&url, "-e", &format!("DROP DATABASE {db}")], None);
+}
+
+#[test]
 fn backslash_c_opens_saved_connections_by_name() {
     let dir = test_dir("saved-c");
     let other = dir.join("other.db");
