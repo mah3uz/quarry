@@ -775,3 +775,25 @@ async fn a_mysql_warning_inside_a_batch_is_still_reported() {
     assert!(at(5).notices.iter().any(|n| n.message.contains("Data truncated")), "the last statement's warning has the server's text: {:?}", at(5).notices);
     db.drop(c).await;
 }
+
+#[tokio::test]
+async fn mysql_delimiter_unit_failing_in_its_second_statement_fails_at_its_line_and_rolls_back() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_unit").await else { return };
+    let script = "CREATE TABLE d (a int PRIMARY KEY);\nDELIMITER //\nINSERT INTO d VALUES (1); INSERT INTO d VALUES (1)//\nINSERT INTO d VALUES (4)//\nDELIMITER ;\n";
+    let run = import(&mut c, &write("unit-my.sql", script), ImportOptions::default()).await;
+    let f = failed(&run.outcome);
+    assert_eq!((f.statement_line, f.code.as_deref()), (Some(3), Some("1062")));
+    assert_eq!(one(&mut c, "SELECT COUNT(*) FROM d").await, "0", "the unit's first INSERT ran and was rolled back");
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn mysql_error_after_a_unit_of_several_statements_is_not_dropped() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_unit_after").await else { return };
+    let script = "CREATE TABLE d (a int PRIMARY KEY);\nDELIMITER //\nINSERT INTO d VALUES (1); INSERT INTO d VALUES (2); INSERT INTO d VALUES (3)//\nINSERT INTO d VALUES (2)//\nINSERT INTO d VALUES (4)//\nDELIMITER ;\n";
+    let run = import(&mut c, &write("unit-after-my.sql", script), ImportOptions::default()).await;
+    let f = failed(&run.outcome);
+    assert_eq!((f.statement_line, f.code.as_deref()), (Some(4), Some("1062")), "the duplicate is its own statement's error");
+    assert_eq!(one(&mut c, "SELECT COUNT(*) FROM d").await, "0");
+    db.drop(c).await;
+}
