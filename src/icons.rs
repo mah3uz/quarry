@@ -98,12 +98,12 @@ pub fn get() -> &'static Icons {
 /// The ASCII stand-in for a glyph quarry draws around the data. Each is one cell wide, as its glyph is.
 pub fn ascii_for(glyph: char) -> Option<&'static str> {
     Some(match glyph {
-        '─' | '═' | '—' | '·' => "-",
+        '─' | '═' | '—' | '·' | '━' | '╸' | '–' => "-",
         '│' | '║' | '┃' | '▌' | '▍' => "|",
         '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' => "+",
         '╔' | '╗' | '╚' | '╝' | '╠' | '╣' | '╦' | '╩' | '╬' => "+",
         '…' | '░' => ".",
-        '•' | '▪' => "*",
+        '•' | '▪' | '●' => "*",
         '█' | '▄' | '▀' => "#",
         '↑' => "^",
         '↓' => "v",
@@ -111,6 +111,7 @@ pub fn ascii_for(glyph: char) -> Option<&'static str> {
         '→' | '▸' => ">",
         '↵' => "$",
         '✓' => "y",
+        '○' => "o",
         '“' | '”' => "\"",
         'µ' => "u",
         _ => return None,
@@ -630,10 +631,13 @@ mod tests {
         let sources = [
             include_str!("tui/app.rs"),
             include_str!("tui/dialogs.rs"),
+            include_str!("tui/import.rs"),
+            include_str!("tui/jobs.rs"),
             include_str!("tui/keymap.rs"),
             include_str!("tui/palette.rs"),
             include_str!("tui/sidebar.rs"),
             include_str!("tui/tabs.rs"),
+            include_str!("tui/transfer.rs"),
             include_str!("tui/ui.rs"),
             include_str!("tui/widgets/bar.rs"),
             include_str!("tui/widgets/editor.rs"),
