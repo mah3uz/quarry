@@ -197,6 +197,82 @@ The mouse works everywhere unless you set `mouse = false`:
   [favourite query](/advanced/favorites). Saved favourites appear in the palette.
 - **Open SQL file…** and **Save editor to file…** are in the palette.
 
+## Import, export and dump
+
+Three dialogs move data between the database and a file. Each one runs as a **background job on its
+own connection**, so you keep working in the TUI while it runs. One job runs at a time.
+
+| To | Press | In the explorer |
+|---|---|---|
+| Import an SQL file | <kbd>Alt</kbd>+<kbd>I</kbd> | <kbd>I</kbd> |
+| Dump the database | <kbd>Alt</kbd>+<kbd>D</kbd> | <kbd>D</kbd> (on a table, that table starts checked) |
+| Export a table or result | <kbd>Ctrl</kbd>+<kbd>X</kbd> on a table tab or query results | <kbd>e</kbd> on a table |
+
+All three are in the command palette too. In every dialog, <kbd>Tab</kbd> moves between fields,
+<kbd>←</kbd> / <kbd>→</kbd> change a choice, <kbd>Enter</kbd> starts, and <kbd>Esc</kbd> closes it. In
+the **File** field, <kbd>Tab</kbd> completes the path. If the file exists, <kbd>Enter</kbd> asks
+once before replacing it.
+
+### Export
+
+<kbd>Ctrl</kbd>+<kbd>X</kbd> opens the Export dialog. It no longer writes what the grid shows: it
+runs the table or the query again into the file, so you get every row, not just the loaded page.
+A query that changes data can't be exported.
+
+- **Format:** CSV, TSV, JSON, JSONL or SQL INSERT. Changing it changes the file's extension.
+- **File:** an ending of `.gz` or `.zst` compresses the file. The line below the field says what
+  will happen.
+- **Rows:** on a table tab with a filter, choose the whole table or the current filter (with its
+  sort). Otherwise it is every row.
+- **Options:** a header row for CSV and TSV.
+
+### Dump
+
+The Dump dialog writes a SQL script of the database, as `\dump` does. A name ending in `.gz` or
+`.zst` compresses it.
+
+- **Scope:** the whole database, or the tables you check in the list below (<kbd>Space</kbd>
+  checks, <kbd>a</kbd> checks all).
+- **Content:** schema and data, schema only, or data only.
+- **Batch:** rows per `INSERT`. It doesn't apply to a schema-only dump.
+
+### Import
+
+The Import dialog loads a `.sql` file, gzip or zstd compressed, or a `.tar` holding one, such as a
+`pg_dump`, `mysqldump` or `\dump` file. It reads the file as soon as you stop typing, and the
+**Detected** line shows what it found.
+
+- **Transaction:** *one (roll back on error)*, *every 1000* statements, or *none*. The first two
+  are disabled when the script has its own `BEGIN` / `COMMIT`, or a statement that can't run in a
+  transaction, such as `VACUUM`; the line below says which statement and where. On MySQL the
+  note says that DDL can't be rolled back.
+- **On error:** *stop*, which rolls back what isn't committed, or *skip and count*.
+- **Destructive statements:** when the file has `DROP`, `TRUNCATE` or similar and
+  `destructive_warning` is on, the first <kbd>Enter</kbd> shows how many and where the first one is.
+  A second <kbd>Enter</kbd> imports. <kbd>Esc</kbd> goes back.
+- **Dry run:** <kbd>Ctrl</kbd>+<kbd>D</kbd>, or the **Dry run** button, reads the file and counts
+  its statements by kind. Nothing is sent to the server, and it needs no confirmation.
+- **Read-only connections:** Import is off. A dry run still works.
+
+A file with client commands such as `\c` or `\set` can't be imported here, since the TUI has no
+session to run them in. Use `\i` in the REPL.
+
+### While it runs
+
+The status bar shows the job: what it is doing, a progress bar when the size is known, the rows,
+the speed, and the object being written. For an import it counts statements and bytes read.
+
+<kbd>Alt</kbd>+<kbd>K</kbd> cancels the job (`cancel_job`). <kbd>Esc</kbd> doesn't, because it
+belongs to the query and the editor you are working in. A cancelled export or dump leaves no
+partial file; a cancelled import rolls back what isn't committed. Starting a second job while one
+runs shows a notice with the key.
+
+When the job ends, a notice shows the result, and the full outcome goes to the **Messages** pane of
+the query tab you are in: counts, the file, the time, and for a failure the error and what state the
+database was left in. Press <kbd>m</kbd> in the results to read it. When a failure or a cancelled
+import needs reading and no query tab is in front, it opens in a dialog instead. After an import that ran DDL,
+the explorer reloads its schema.
+
 ## Transactions
 
 Run `BEGIN` in the editor to start a transaction; the `TX` badge appears. **Commit transaction** and
@@ -220,5 +296,6 @@ transaction asks first, and the transaction is rolled back.
 ## Related
 
 - [Browsing and editing tables](/guides/editing-data)
+- [Scripts, exports and pipes](/guides/scripting#importing-dumps): the same imports and dumps from the command line
 - [Key bindings and vim mode](/advanced/keybindings)
 - [Asking a model for SQL](/guides/ai)

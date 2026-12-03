@@ -51,6 +51,9 @@ of the keys of the editor, the grids, the table view and the explorer: see
 | <kbd>Ctrl</kbd>+<kbd>G</kbd> | Go to a table (fuzzy search) |
 | <kbd>Ctrl</kbd>+<kbd>Y</kbd> | Theme picker (outside the editor, where it's redo) |
 | <kbd>Ctrl</kbd>+<kbd>R</kbd> | History |
+| <kbd>Alt</kbd>+<kbd>I</kbd> | [Import](/guides/tui#import-export-and-dump) an SQL file into the connection (`import`) |
+| <kbd>Alt</kbd>+<kbd>D</kbd> | Dump the database to an SQL file (`dump`) |
+| <kbd>Alt</kbd>+<kbd>K</kbd> | Cancel the running import, export or dump (`cancel_job`) |
 | <kbd>Ctrl</kbd>+<kbd>Q</kbd> | Quit |
 
 ### Query tab
@@ -63,7 +66,7 @@ of the keys of the editor, the grids, the table view and the explorer: see
 | <kbd>F7</kbd> / <kbd>Shift</kbd>+<kbd>F7</kbd> | Explain / explain analyze |
 | <kbd>Alt</kbd>+<kbd>F</kbd> | Format the SQL |
 | <kbd>Ctrl</kbd>+<kbd>S</kbd> | Save as a favourite |
-| <kbd>Ctrl</kbd>+<kbd>X</kbd> | Export results to a file (outside the editor, where it's cut) |
+| <kbd>Ctrl</kbd>+<kbd>X</kbd> | Export to a file (`export`): opens the Export dialog and runs the query again into the file. Outside the editor, where it's cut |
 | <kbd>Ctrl</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd> | Resize the editor / results split |
 
 ### Editor
@@ -110,7 +113,7 @@ In the completion menu: <kbd>↓</kbd> / <kbd>↑</kbd> (or <kbd>Ctrl</kbd>+<kbd
 | <kbd>[</kbd> / <kbd>]</kbd> | Previous / next result set |
 | <kbd>m</kbd> | Messages |
 | <kbd>i</kbd> | Back to the editor |
-| <kbd>Ctrl</kbd>+<kbd>X</kbd> | Export to a file |
+| <kbd>Ctrl</kbd>+<kbd>X</kbd> | Export to a file: runs the query again into the file, not just the rows on screen |
 
 ### Table view
 
@@ -139,6 +142,9 @@ In the completion menu: <kbd>↓</kbd> / <kbd>↑</kbd> (or <kbd>Ctrl</kbd>+<kbd
 | <kbd>i</kbd> | Insert the name into the editor |
 | <kbd>g</kbd> + <kbd>s</kbd> / <kbd>i</kbd> / <kbd>u</kbd> / <kbd>d</kbd> / <kbd>c</kbd> / <kbd>x</kbd> / <kbd>n</kbd> | Write a SELECT / INSERT / UPDATE / DELETE / CREATE / DROP / COUNT |
 | <kbd>/</kbd> | Filter the tree |
+| <kbd>e</kbd> | Export the selected table (`explorer_export`) |
+| <kbd>D</kbd> | Dump the database, or the selected table (`explorer_dump`) |
+| <kbd>I</kbd> | Import an SQL file into the database (`explorer_import`) |
 | <kbd>r</kbd>, <kbd>F5</kbd> | Reload the schema |
 | <kbd>n</kbd> | New connection |
 | <kbd>Ctrl</kbd>+<kbd>X</kbd> | Disconnect |
@@ -161,6 +167,7 @@ In the completion menu: <kbd>↓</kbd> / <kbd>↑</kbd> (or <kbd>Ctrl</kbd>+<kbd
 | <kbd>Esc</kbd>, <kbd>n</kbd>, <kbd>q</kbd> | Cancel |
 | <kbd>Ctrl</kbd>+<kbd>U</kbd> / <kbd>Ctrl</kbd>+<kbd>K</kbd> | Delete to start / end of the input |
 | <kbd>Ctrl</kbd>+<kbd>W</kbd> | Delete a word |
+| <kbd>Ctrl</kbd>+<kbd>D</kbd> | Dry run, in the Import dialog (not rebindable) |
 
 ### Connections
 
