@@ -255,9 +255,15 @@ impl Importer {
                 }
                 Item::Meta { text, line } => {
                     let skipped = self.opts.from_line.is_some_and(|f| line < f);
-                    if !skipped && !self.opts.dry_run && !ignored_meta(&text, self.backend) {
-                        return Step::Meta { text, line };
+                    if skipped || self.opts.dry_run || ignored_meta(&text, self.backend) {
+                        continue;
                     }
+                    if (self.ours || self.autocommit.is_some()) && changes_connection(&text, self.backend) {
+                        if let Some(o) = self.leave_transaction(conn, &text, line).await {
+                            return self.finish(o);
+                        }
+                    }
+                    return Step::Meta { text, line };
                 }
                 // The data of a COPY that was skipped or refused.
                 Item::CopyData(_) | Item::CopyEnd { .. } => {}
@@ -273,6 +279,23 @@ impl Importer {
         let o = self.cancelled(conn, None).await;
         self.finished = Some(o.clone());
         o
+    }
+
+    /// Before a client command replaces the connection, which would drop what our transaction holds.
+    async fn leave_transaction(&mut self, conn: &mut Connection, text: &str, line: u64) -> Option<Outcome> {
+        if self.opts.tx == TxMode::Single {
+            let e = DbError::query(format!("{text} can't run inside the import's transaction"));
+            return Some(self.stop(conn, line, text, e).await);
+        }
+        if let Err(e) = self.commit(conn).await {
+            return Some(self.stop(conn, line, "COMMIT", e).await);
+        }
+        if let Some(saved) = self.autocommit.take() {
+            let _ = control(conn, &format!("SET autocommit = {saved}")).await;
+        }
+        self.plan = Plan::Each;
+        self.reason = Some(format!("{text} changed the connection"));
+        None
     }
 
     fn finish(&mut self, o: Outcome) -> Step {

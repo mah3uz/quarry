@@ -292,6 +292,32 @@ async fn mysql_failure_rolls_back_rows_and_says_ddl_stays() {
 }
 
 #[tokio::test]
+async fn mysql_commits_before_a_client_command_changes_the_connection() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_conn").await else { return };
+    let script = "CREATE TABLE t (id int);\nINSERT INTO t VALUES (1);\n\\u quarry_test_import_my_conn\nINSERT INTO t VALUES (2);\n";
+    let path = write("reconnect-my.sql", script);
+    let mut imp = Importer::new(input::open(&path).unwrap(), None, Backend::MySql, ";", "test".into(), ImportOptions::default());
+    let mut other = db.connect().await;
+    loop {
+        match imp.step(&mut c).await {
+            Step::Running => {}
+            Step::Meta { line, .. } => {
+                assert_eq!(line, 3);
+                assert_eq!(one(&mut other, "SELECT COUNT(*) FROM t").await, "1", "a new connection would drop uncommitted rows");
+                assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1");
+            }
+            Step::Finished(o) => {
+                done(&o);
+                break;
+            }
+        }
+    }
+    assert_eq!(one(&mut other, "SELECT COUNT(*) FROM t").await, "2");
+    drop(other);
+    db.drop(c).await;
+}
+
+#[tokio::test]
 async fn pg_continue_skips_failures_with_savepoints() {
     let Some((db, mut c)) = TestDb::create(pg_admin(), "pg_continue").await else { return };
     let script = "CREATE TABLE t (id int PRIMARY KEY);
