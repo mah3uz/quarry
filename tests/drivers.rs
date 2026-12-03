@@ -1270,3 +1270,42 @@ async fn pg_catalog_stays_fast_with_thousands_of_tables() {
     assert!(took < Duration::from_millis(200), "catalog load took {took:?}");
     db.drop(c).await;
 }
+
+#[tokio::test]
+async fn my_batch_item_that_runs_as_several_statements_owns_their_results_and_errors() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_batch_multi").await else { return };
+    q(&mut c, "CREATE TABLE t (a int PRIMARY KEY)").await;
+    let b = c.execute_batch(&[b"INSERT INTO t VALUES (1)", b"INSERT INTO t VALUES (2); INSERT INTO t VALUES (1)", b"INSERT INTO t VALUES (3)"]).await;
+    assert_eq!(b.done.len(), 1, "the item whose second statement failed is the failure");
+    assert_eq!(b.error.as_ref().and_then(|e| e.code.as_deref()), Some("1062"));
+    assert_eq!(scalar(&mut c, "SELECT COUNT(*) FROM t WHERE a = 3").await, Value::Int(0), "the item after it didn't run");
+
+    let b = c.execute_batch(&[b"INSERT INTO t VALUES (10); INSERT INTO t VALUES (11)", b"INSERT INTO t VALUES (10)", b"INSERT INTO t VALUES (12)"]).await;
+    assert_eq!(b.done.len(), 1, "a later item's error is its own, not lost behind the extra result");
+    assert_eq!(b.done[0].rows_affected, Some(2));
+    assert_eq!(b.error.as_ref().and_then(|e| e.code.as_deref()), Some("1062"));
+
+    let b = c.execute_batch(&[b"INSERT INTO t VALUES (20) /*", b"*/ , (21)"]).await;
+    assert_eq!(b.done.len(), 1, "fewer results than items is a failure, not a success");
+    assert!(b.error.is_some());
+    assert_eq!(scalar(&mut c, "SELECT 5").await, Value::Int(5), "the connection is clean after each batch");
+
+    q(&mut c, "SET autocommit = 0").await;
+    let b = c.execute_batch(&[b"INSERT INTO t VALUES (30); INSERT INTO t VALUES (30)"]).await;
+    assert!(b.done.is_empty() && b.error.is_some());
+    assert!(c.in_transaction(), "the item's first INSERT opened a transaction that a rollback must see");
+    q(&mut c, "ROLLBACK").await;
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn my_later_error_in_a_multi_statement_query_surfaces() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "my_multi_err").await else { return };
+    q(&mut c, "CREATE TABLE t (a int PRIMARY KEY)").await;
+    let (res, _) = events(&mut c, "INSERT INTO t VALUES (1); INSERT INTO t VALUES (1)").await;
+    assert_eq!(res.unwrap_err().code.as_deref(), Some("1062"));
+    let (res, _) = events(&mut c, "SELECT 1; INSERT INTO t VALUES (1)").await;
+    assert_eq!(res.unwrap_err().code.as_deref(), Some("1062"), "after a result with rows too");
+    assert_eq!(scalar(&mut c, "SELECT 5").await, Value::Int(5), "the error isn't left for the next query");
+    db.drop(c).await;
+}
