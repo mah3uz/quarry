@@ -9,7 +9,9 @@ use quarry::conn::ConnSpec;
 use quarry::db::*;
 use quarry::import::run::{Found, Importer, Step, prescan};
 use quarry::import::{ImportOptions, OnError, TxMode, input};
-use quarry::progress::{Failure, Outcome, OutcomeKind};
+use std::sync::{Arc, Mutex};
+
+use quarry::progress::{Failure, Hint, Outcome, OutcomeKind, Surface};
 
 /// Compile-time check: the TUI runs imports on spawned tasks.
 #[allow(dead_code)]
@@ -23,6 +25,16 @@ struct Run {
     outcome: Outcome,
     metas: Vec<(String, u64)>,
     failures: Vec<Failure>,
+    seen: Vec<Seen>,
+}
+
+/// One call of the per-statement observer.
+struct Seen {
+    sql: String,
+    line: u64,
+    elapsed: Duration,
+    error: Option<DbError>,
+    notices: Vec<Notice>,
 }
 
 async fn import(conn: &mut Connection, path: &Path, opts: ImportOptions) -> Run {
@@ -30,11 +42,20 @@ async fn import(conn: &mut Connection, path: &Path, opts: ImportOptions) -> Run 
     let scan = prescan(|| input::open(path), backend, ";").expect("prescan");
     let mut imp = Importer::new(input::open(path).expect("open"), Some(scan), backend, ";", "test".into(), opts);
     let mut metas = Vec::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    imp.on_statement(Box::new(move |d| {
+        let (sql, line, elapsed) = (d.sql.to_string(), d.line, d.elapsed);
+        sink.lock().unwrap().push(Seen { sql, line, elapsed, error: d.error.cloned(), notices: d.notices.to_vec() });
+    }));
     loop {
         match imp.step(conn).await {
             Step::Running => {}
             Step::Meta { text, line } => metas.push((text, line)),
-            Step::Finished(outcome) => return Run { outcome: *outcome, metas, failures: imp.failures().to_vec() },
+            Step::Finished(outcome) => {
+                let seen = std::mem::take(&mut *seen.lock().unwrap());
+                return Run { outcome: *outcome, metas, failures: imp.failures().to_vec(), seen };
+            }
         }
     }
 }
@@ -286,7 +307,7 @@ async fn mysql_failure_rolls_back_rows_and_says_ddl_stays() {
     assert_eq!(f.statement_line, Some(5));
     assert!(f.state.contains("MySQL can't roll back DDL: tables created before the error remain"), "{}", f.state);
     assert_eq!(one(&mut c, "SELECT COUNT(*) FROM t").await, "0", "the INSERTs after the DDL were rolled back");
-    assert_eq!(f.hint.as_deref(), Some("Fix it and run again with --from-line 2 to continue."));
+    assert_eq!(f.hint, Some(Hint::ResumeFrom(2)));
     assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1");
     db.drop(c).await;
 }
@@ -505,7 +526,7 @@ async fn mysql_failure_inside_a_batch_is_its_own_and_rolls_back_the_rows() {
     assert_eq!(run.outcome.progress.errors, 1);
     assert_eq!(run.outcome.progress.statements, 120);
     assert_eq!(one(&mut c, "SELECT COUNT(*) FROM t").await, "0", "the rows before it were in the transaction");
-    assert_eq!(f.hint.as_deref(), Some("Fix it and run again with --from-line 2 to continue."), "nothing after the DDL committed");
+    assert_eq!(f.hint, Some(Hint::ResumeFrom(2)), "nothing after the DDL committed");
     assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1");
     db.drop(c).await;
 }
@@ -608,15 +629,31 @@ async fn pg_cancelled_statement_ends_the_import_with_a_resume_line() {
     let o = ImportOptions { tx: TxMode::None, on_error: OnError::Continue, ..Default::default() };
     let mut imp = Importer::new(input::open(&path).unwrap(), None, Backend::Postgres, ";", "test".into(), o);
     let cancel = c.cancel_handle();
-    let (step, _) = tokio::join!(imp.step(&mut c), async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        cancel.cancel().await.expect("cancel request");
-    });
+    let mut watcher = db.connect().await;
+    let (step, _) = tokio::join!(
+        async {
+            loop {
+                match imp.step(&mut c).await {
+                    Step::Running => continue,
+                    other => break other,
+                }
+            }
+        },
+        async {
+            // A cancel that lands before pg_sleep starts finds the session idle and does nothing.
+            let sleeping = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE 'SELECT pg_sleep%'";
+            while one(&mut watcher, sleeping).await == "0" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            cancel.cancel().await.expect("cancel request");
+        }
+    );
+    drop(watcher);
     let Step::Finished(o) = step else { panic!("a cancelled statement ends the import, even under --continue") };
     match &o.result {
         OutcomeKind::Cancelled { state, resume_hint } => {
             assert_eq!(state, "2 statements before line 3 committed.");
-            assert_eq!(resume_hint.as_deref(), Some("Run it again with --from-line 3 to continue."));
+            assert_eq!(resume_hint, &Some(Hint::ResumeFrom(3)));
         }
         other => panic!("expected Cancelled, got {other:?}"),
     }
@@ -656,4 +693,85 @@ async fn sqlite_batched_inserts_count_exactly_and_a_mid_batch_failure_rolls_back
     assert_eq!(f.statement.as_deref(), Some("INSERT INTO t VALUES (7)"));
     assert_eq!(f.state, "Rolled back — nothing changed.");
     assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "500");
+}
+
+#[test]
+fn a_hint_is_worded_for_the_surface_that_shows_it() {
+    let skip = |s| Hint::SkipFailing.text(s);
+    assert!(skip(Surface::Cli).contains("--continue-on-error") && skip(Surface::Cli).contains("run the file again"));
+    assert!(skip(Surface::Repl).contains("\\i") && skip(Surface::Repl).contains("start quarry with --continue-on-error"));
+    assert!(skip(Surface::Tui).contains("On error") && !skip(Surface::Tui).contains("--"), "the TUI has no flags");
+    let from = |s| Hint::ResumeFrom(7).text(s);
+    assert!(from(Surface::Cli).contains("--from-line 7"));
+    assert!(from(Surface::Repl).contains("\\i --from-line 7"));
+    assert!(from(Surface::Tui).contains("line 7") && !from(Surface::Tui).contains("--from-line"), "the TUI has no from-line");
+    assert!(Hint::OwnTransactions.text(Surface::Cli).contains("--no-transaction"));
+    assert!(Hint::OwnTransactions.text(Surface::Tui).contains("Transaction"));
+}
+
+#[tokio::test]
+async fn the_observer_sees_every_statement_once_in_order_batched_or_not() {
+    for (admin, tag) in [(pg_admin(), "obs_pg"), (my_admin(), "obs_my")] {
+        let Some((db, mut c)) = TestDb::create(admin, tag).await else { continue };
+        let script = "CREATE TABLE t (id int);\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\nSELECT COUNT(*) FROM t;\nINSERT INTO t VALUES (3);\n";
+        let run = import(&mut c, &write(&format!("{tag}.sql"), script), opts(TxMode::Every(1000), OnError::Stop)).await;
+        done(&run.outcome);
+        let seen: Vec<(&str, u64)> = run.seen.iter().map(|s| (s.sql.as_str(), s.line)).collect();
+        let want: Vec<(&str, u64)> = script.lines().map(|l| l.trim_end_matches(';')).zip(1..).collect();
+        assert_eq!(seen, want, "{tag}: each statement once, in order, with its line");
+        assert!(run.seen.iter().all(|s| s.error.is_none() && s.elapsed > Duration::ZERO), "{tag}: every statement has a duration");
+        db.drop(c).await;
+    }
+}
+
+#[tokio::test]
+async fn a_failing_statement_is_observed_with_its_error_and_keeps_the_servers_detail() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "obs_fail").await else { return };
+    let script = "CREATE TABLE t (id int PRIMARY KEY);\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (1);\n";
+    for (tag, tx) in [("plain", TxMode::None), ("batched", TxMode::Single)] {
+        q(&mut c, "DROP TABLE IF EXISTS t").await;
+        let run = import(&mut c, &write(&format!("obs_fail_{tag}.sql"), script), opts(tx, OnError::Stop)).await;
+        let f = failed(&run.outcome);
+        assert_eq!(f.db_detail.as_deref(), Some("Key (id)=(1) already exists."), "{tag}");
+        assert_eq!(f.statement_line, Some(3), "{tag}");
+        let last = run.seen.last().expect("observed");
+        assert_eq!((last.line, last.error.is_some()), (3, true), "{tag}: the failed statement is observed too");
+        assert_eq!(run.seen.len(), 3, "{tag}");
+    }
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn postgres_notices_arrive_with_the_statement_that_raised_them() {
+    let Some((db, mut c)) = TestDb::create(pg_admin(), "obs_notice").await else { return };
+    let script = "SELECT 1;\nDO $$ BEGIN RAISE NOTICE 'hello %', 1; END $$;\nSELECT 2;\n";
+    let run = import(&mut c, &write("obs_notice.sql", script), opts(TxMode::None, OnError::Stop)).await;
+    done(&run.outcome);
+    let with: Vec<u64> = run.seen.iter().filter(|s| s.notices.iter().any(|n| n.message == "hello 1")).map(|s| s.line).collect();
+    assert_eq!(with, [2], "{:?}", run.seen.iter().map(|s| (s.line, s.notices.len())).collect::<Vec<_>>());
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn mysql_warnings_are_read_for_a_statement_that_reports_them() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "obs_warn").await else { return };
+    let script = "SET SESSION sql_mode = '';\nCREATE TABLE t (s varchar(3));\nINSERT INTO t VALUES ('abcdef');\n";
+    let run = import(&mut c, &write("obs_warn.sql", script), opts(TxMode::None, OnError::Stop)).await;
+    done(&run.outcome);
+    let insert = run.seen.iter().find(|s| s.line == 3).expect("observed");
+    assert!(insert.notices.iter().any(|n| n.severity == "Warning" && n.message.contains("Data truncated")), "{:?}", insert.notices);
+    db.drop(c).await;
+}
+
+#[tokio::test]
+async fn a_mysql_warning_inside_a_batch_is_still_reported() {
+    let Some((db, mut c)) = TestDb::create(my_admin(), "obs_warn_batch").await else { return };
+    let script = "SET SESSION sql_mode = '';\nCREATE TABLE t (s varchar(3));\nINSERT INTO t VALUES ('abcdef');\nINSERT INTO t VALUES ('x');\nINSERT INTO t VALUES ('ghijkl');\n";
+    let run = import(&mut c, &write("obs_warn_batch.sql", script), opts(TxMode::Every(1000), OnError::Stop)).await;
+    done(&run.outcome);
+    let at = |line| run.seen.iter().find(|s| s.line == line).expect("observed");
+    assert!(!at(3).notices.is_empty(), "an earlier statement's warning is at least counted");
+    assert!(at(4).notices.is_empty());
+    assert!(at(5).notices.iter().any(|n| n.message.contains("Data truncated")), "the last statement's warning has the server's text: {:?}", at(5).notices);
+    db.drop(c).await;
 }

@@ -427,6 +427,64 @@ fn log_queries_logs_every_statement_of_a_script() {
 }
 
 #[test]
+fn log_queries_gives_each_script_statement_its_own_time_and_status() {
+    let dir = test_dir("log-script-status");
+    std::fs::write(dir.join("config/config.toml"), "[main]\nlog_queries = true\n").unwrap();
+    let file = dir.join("s.sql");
+    std::fs::write(&file, "create table logged (id integer primary key);\ninsert into logged values (1);\ninsert into logged values (1);\ninsert into logged values (2);\n").unwrap();
+    let o = quarry_in(&dir, &[dir.join("a.db").to_str().unwrap(), "-f", file.to_str().unwrap(), "--no-transaction"], "");
+    assert!(!o.status.success());
+    let log = std::fs::read_to_string(dir.join("data/quarry.log")).unwrap();
+    let fields: Vec<Vec<&str>> = log.lines().map(|l| l.splitn(4, '\t').collect()).collect();
+    assert_eq!(fields.len(), 3, "the statement after the failure never ran, so it isn't logged: {log}");
+    assert!(fields.iter().all(|f| f[1].ends_with('s') && f[1] != "-"), "a real duration on every line: {log}");
+    assert_eq!([fields[0][2], fields[1][2]], ["ok", "ok"]);
+    assert!(fields[2][2].starts_with("error: ") && fields[2][3].contains("(1)"), "the failed statement carries its error: {log}");
+}
+
+#[test]
+fn a_script_prints_server_notices_while_it_runs() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    let dir = test_dir("script-notice");
+    let file = dir.join("s.sql");
+    std::fs::write(&file, "DO $$ BEGIN RAISE NOTICE 'hello %', 1; END $$;\nselect 1;\n").unwrap();
+    let o = quarry(&[&url, "-f", file.to_str().unwrap()], None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("NOTICE: hello 1"), "{}", stderr(&o));
+}
+
+#[test]
+fn a_script_prints_mysql_warnings() {
+    let Some(url) = server("QUARRY_TEST_MYSQL", "mysql://root@127.0.0.1:3306") else { return };
+    let db = server_db(&url, "quarry_test_cli_warn");
+    let dir = test_dir("script-warning");
+    let file = dir.join("s.sql");
+    std::fs::write(&file, "set session sql_mode = '';\ncreate table w (s varchar(3));\ninsert into w values ('abcdef');\n").unwrap();
+    let o = quarry(&[&db, "-f", file.to_str().unwrap()], None);
+    drop_databases(&with_database(&url, "mysql"), &["quarry_test_cli_warn"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("Warning: Data truncated for column 's' at row 1 (1265)"), "{}", stderr(&o));
+}
+
+#[test]
+fn a_failed_script_statement_shows_the_servers_detail_and_each_surface_names_its_own_flags() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    let db = server_db(&url, "quarry_test_cli_detail");
+    let dir = test_dir("script-detail");
+    let file = dir.join("s.sql");
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, "create table d (id int primary key);\ninsert into d values (1);\ninsert into d values (1);\n").unwrap();
+    let cli = quarry(&[&db, "-f", path], None);
+    let repl = quarry(&[&db, "-e", &format!("\\i {path}")], None);
+    drop_databases(&with_database(&url, "postgres"), &["quarry_test_cli_detail"]);
+    let (cli, repl) = (stderr(&cli), stderr(&repl));
+    assert!(cli.contains("detail: Key (id)=(1) already exists."), "{cli}");
+    assert!(cli.contains("use --continue-on-error to skip failing statements"), "{cli}");
+    assert!(repl.contains("detail: Key (id)=(1) already exists."), "{repl}");
+    assert!(repl.contains("start quarry with --continue-on-error"), "{repl}");
+}
+
+#[test]
 fn spooled_stdin_leaves_nothing_in_the_temp_dir() {
     let dir = test_dir("spool");
     let tmp = dir.join("tmp");

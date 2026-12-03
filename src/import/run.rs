@@ -11,7 +11,7 @@ use super::input::Input;
 use super::reader::{Item, ScriptReader};
 use super::{Compression, DumpOrigin, ImportOptions, InputInfo, OnError, TxMode};
 use crate::db::{Backend, Connection, DbError, DbResult, ErrorKind, ExecEvent, Notice, quote_literal};
-use crate::progress::{Failure, Outcome, OutcomeKind, Progress, TransferKind};
+use crate::progress::{Failure, Hint, Outcome, OutcomeKind, Progress, TransferKind};
 use crate::special::{self, Special};
 use crate::sql::classify::{self, TxEffect};
 use crate::sql::lexer::{Token, TokenKind, tokenize, unquote_ident};
@@ -25,6 +25,8 @@ const WINDOW_BYTES: usize = 1 << 20;
 const HEAD: usize = 1024;
 const EXCERPT: usize = 300;
 const KEEP: usize = 5;
+/// Notices kept per statement; a loop with RAISE NOTICE can send thousands.
+const NOTICE_CAP: usize = 100;
 const SAVEPOINT: &str = "quarry_import";
 const READ_ONLY: &str = "Read-only mode: statement refused (use \\readonly off to allow writes)";
 const DESTRUCTIVE: &[&str] = &["drop", "truncate", "shutdown", "unconditional_update", "unconditional_delete"];
@@ -132,6 +134,24 @@ enum Plan {
 /// Takes the result events of statements that return rows; see [`Importer::show_results`].
 pub type Results = Box<dyn FnMut(ExecEvent) + Send>;
 
+/// One executed statement, as [`Importer::on_statement`] sees it.
+pub struct StatementDone<'a> {
+    pub sql: &'a str,
+    pub line: u64,
+    /// For a statement sent in a batch, the batch's time divided evenly.
+    pub elapsed: Duration,
+    /// The server's command tag; `None` for a statement sent in a batch.
+    pub status: Option<&'a str>,
+    pub rows: u64,
+    pub error: Option<&'a DbError>,
+    /// What the server said while running it. For a batch, the notices that can't be told apart
+    /// by statement go with the last one; MySQL warnings are read only for the last statement.
+    pub notices: &'a [Notice],
+}
+
+/// Called after every statement the server ran, in order.
+pub type Observer = Box<dyn FnMut(&StatementDone<'_>) + Send>;
+
 /// Runs a script on a connection in slices, so the caller can draw progress and take Ctrl-C.
 pub struct Importer {
     reader: ScriptReader<Box<dyn BufRead + Send>>,
@@ -164,9 +184,9 @@ pub struct Importer {
     objects: [u64; OBJECTS.len()],
     kinds: Vec<(String, u64)>,
     warnings: u64,
-    notices: Vec<Notice>,
     failures: Vec<Failure>,
     results: Option<Results>,
+    observer: Option<Observer>,
     /// Statements to send together; see [`Importer::batchable`].
     window: Vec<Queued>,
     window_bytes: usize,
@@ -217,9 +237,9 @@ impl Importer {
             objects: [0; OBJECTS.len()],
             kinds: Vec::new(),
             warnings: 0,
-            notices: Vec::new(),
             failures: Vec::new(),
             results: None,
+            observer: None,
             window: Vec::new(),
             window_bytes: 0,
             window_cap: WINDOW_BYTES,
@@ -243,9 +263,14 @@ impl Importer {
         self.results = Some(sink);
     }
 
-    /// Server notices (the first few); they aren't printed while importing.
-    pub fn notices(&self) -> &[Notice] {
-        &self.notices
+    pub fn on_statement(&mut self, observer: Observer) {
+        self.observer = Some(observer);
+    }
+
+    fn observe(&mut self, done: StatementDone<'_>) {
+        if let Some(f) = self.observer.as_mut() {
+            f(&done);
+        }
     }
 
     /// Runs statements for about 50 ms. A COPY block always runs to its end within one step.
@@ -359,10 +384,6 @@ impl Importer {
 
     async fn start(&mut self, conn: &mut Connection) -> Option<Outcome> {
         if let Some((message, line)) = self.refusal.take() {
-            let hint = match self.opts.tx {
-                TxMode::Every(_) => "Import it without --transaction-size: each statement then commits on its own.",
-                _ => "Import it without a single transaction: each statement then commits on its own.",
-            };
             let f = Failure {
                 location: Some(self.location(line)),
                 statement_index: None,
@@ -371,7 +392,9 @@ impl Importer {
                 statement: None,
                 statement_line: Some(line),
                 state: "Nothing was executed.".into(),
-                hint: Some(hint.into()),
+                hint: Some(Hint::OwnTransactions),
+                db_detail: None,
+                db_hint: None,
             };
             return Some(self.outcome(OutcomeKind::Failed(f)));
         }
@@ -416,6 +439,8 @@ impl Importer {
             statement_line: None,
             state: "Nothing was executed.".into(),
             hint: None,
+            db_detail: e.detail,
+            db_hint: e.hint,
         };
         self.outcome(OutcomeKind::Failed(f))
     }
@@ -473,15 +498,25 @@ impl Importer {
             return self.failed(conn, line, &text, e, savepoint).await;
         }
         self.inflight = Some(line);
+        let started = Instant::now();
+        let (mut notices, mut status) = (Vec::new(), None);
         let res = match &shape.copy {
             Some(_) => self.copy(conn, &text).await,
             None => {
                 let (res, d) = exec(conn, &text, raw.as_deref(), self.results.as_mut()).await;
-                self.absorb(d);
+                self.warnings += d.warnings;
+                (notices, status) = (d.notices, d.status);
                 res.map_err(Fail::Db)
             }
         };
+        let elapsed = started.elapsed();
         self.inflight = None;
+        let error = match &res {
+            Err(Fail::Db(e)) => Some(e),
+            _ => None,
+        };
+        let rows = *res.as_ref().unwrap_or(&0);
+        self.observe(StatementDone { sql: &text, line, elapsed, status: status.as_deref(), rows, error, notices: &notices });
         match res {
             Ok(rows) => {
                 self.progress.rows += rows;
@@ -546,12 +581,34 @@ impl Importer {
         let sql: Vec<&[u8]> = window.iter().map(|q| q.raw.as_deref().unwrap_or(q.text.as_bytes())).collect();
         let before = conn.in_transaction();
         self.inflight = Some(window[0].line);
+        let started = Instant::now();
         let batch = conn.execute_batch(&sql).await;
+        let each = started.elapsed() / window.len() as u32;
         self.inflight = None;
         // MySQL with autocommit off: the first statement opens the transaction.
         let in_tx = before || conn.in_transaction();
-        let warnings = batch.done.iter().map(|s| u64::from(s.warnings)).sum();
-        self.absorb(Drained { rows: 0, warnings, notices: batch.notices });
+        self.warnings += batch.done.iter().map(|s| u64::from(s.warnings)).sum::<u64>();
+        let mut notices = vec![Vec::new(); window.len()];
+        for (n, s) in notices.iter_mut().zip(&batch.done).filter(|(_, s)| s.warnings > 0) {
+            let w = u64::from(s.warnings);
+            n.push(Notice { severity: "Warning".into(), message: format!("{} (details are read only for the last statement of a batch)", plural(w, "warning")) });
+        }
+        let last = batch.done.len().min(window.len() - 1);
+        if self.backend == Backend::MySql && batch.error.is_none() && batch.done.last().is_some_and(|s| s.warnings > 0) {
+            let shown = show_warnings(conn).await;
+            if !shown.is_empty() {
+                notices[last] = shown;
+            }
+        }
+        notices[last].extend(batch.notices.iter().take(NOTICE_CAP).cloned());
+        for (i, (q, s)) in window.iter().zip(&batch.done).enumerate() {
+            let rows = s.rows_affected.unwrap_or(0);
+            self.observe(StatementDone { sql: &q.text, line: q.line, elapsed: each, status: None, rows, error: None, notices: &notices[i] });
+        }
+        if let Some(e) = &batch.error {
+            let q = &window[batch.done.len()];
+            self.observe(StatementDone { sql: &q.text, line: q.line, elapsed: each, status: None, rows: 0, error: Some(e), notices: &notices[last] });
+        }
         for (q, s) in window.iter().zip(&batch.done) {
             self.progress.rows += s.rows_affected.unwrap_or(0);
             self.succeeded(in_tx, &q.shape, q.line);
@@ -642,15 +699,6 @@ impl Importer {
         Ok(())
     }
 
-    fn absorb(&mut self, d: Drained) {
-        self.warnings += d.warnings;
-        for n in d.notices {
-            if self.notices.len() < KEEP {
-                self.notices.push(n);
-            }
-        }
-    }
-
     async fn copy(&mut self, conn: &mut Connection, text: &str) -> Result<u64, Fail> {
         let Some(pg) = conn.postgres_mut() else {
             return Err(Fail::Db(DbError::other("COPY … FROM stdin needs Postgres")));
@@ -738,6 +786,8 @@ impl Importer {
             statement_line: None,
             state,
             hint: None,
+            db_detail: None,
+            db_hint: None,
         };
         self.outcome(OutcomeKind::Failed(f))
     }
@@ -752,7 +802,7 @@ impl Importer {
         if !rolled && unknown {
             state.push_str(&format!(" The statement at line {line} may have completed."));
         }
-        let resume_hint = (self.kept > 0 && !self.user_tx).then(|| format!("Run it again with --from-line {resume} to continue."));
+        let resume_hint = (self.kept > 0 && !self.user_tx).then_some(Hint::ResumeFrom(resume));
         self.outcome(OutcomeKind::Cancelled { state, resume_hint })
     }
 
@@ -776,13 +826,13 @@ impl Importer {
         true
     }
 
-    fn state(&self, rolled: bool, lost: bool, resume: u64) -> (String, Option<String>) {
+    fn state(&self, rolled: bool, lost: bool, resume: u64) -> (String, Option<Hint>) {
         let ddl = if self.backend == Backend::MySql && self.ddl_done > 0 {
             " MySQL can't roll back DDL: tables created before the error remain."
         } else {
             ""
         };
-        let from = Some(format!("Fix it and run again with --from-line {resume} to continue."));
+        let from = Some(Hint::ResumeFrom(resume));
         if self.user_tx {
             return ("Your transaction is still open: ROLLBACK undoes the import.".into(), None);
         }
@@ -796,7 +846,7 @@ impl Importer {
         }
         if rolled && self.kept == 0 {
             let s = if ddl.is_empty() { "Rolled back — nothing changed.".to_string() } else { format!("Rolled back.{ddl}") };
-            return (s, Some("Fix it and run the file again, or use --continue to skip failing statements.".into()));
+            return (s, Some(Hint::SkipFailing));
         }
         if rolled {
             let s = format!("Rolled back to line {resume}; {} before it committed.{ddl}", statements(self.kept));
@@ -875,6 +925,8 @@ impl Importer {
             statement_line: Some(line),
             state: String::new(),
             hint: None,
+            db_detail: e.detail,
+            db_hint: e.hint,
         }
     }
 
@@ -1008,6 +1060,7 @@ struct Drained {
     rows: u64,
     warnings: u64,
     notices: Vec<Notice>,
+    status: Option<String>,
 }
 
 /// Runs one statement, counting rows affected and keeping the first notices; the events of a
@@ -1035,13 +1088,14 @@ async fn exec(
             }
             if let ExecEvent::Done(s) = &ev {
                 d.warnings += u64::from(s.warnings);
+                d.status = s.status.clone();
                 if !returned_rows {
                     d.rows += s.rows_affected.unwrap_or(0);
                 }
             }
             match (ev, results.as_mut()) {
                 (ev, Some(sink)) if returned_rows => sink(ev),
-                (ExecEvent::Notice(n), _) if d.notices.len() < KEEP => d.notices.push(n),
+                (ExecEvent::Notice(n), _) if d.notices.len() < NOTICE_CAP => d.notices.push(n),
                 _ => {}
             }
         }
@@ -1050,6 +1104,16 @@ async fn exec(
     let (res, d) = tokio::join!(run, drain);
     let rows = d.rows;
     (res.map(|_| rows), d)
+}
+
+async fn show_warnings(conn: &mut Connection) -> Vec<Notice> {
+    let Ok(rs) = conn.query("SHOW WARNINGS").await else { return Vec::new() };
+    let text = |r: &[crate::db::Value], i: usize| r.get(i).map(|v| v.display().into_owned()).unwrap_or_default();
+    rs.rows
+        .iter()
+        .take(NOTICE_CAP)
+        .map(|r| Notice { severity: text(r, 0), message: format!("{} ({})", text(r, 2), text(r, 1)) })
+        .collect()
 }
 
 async fn control(conn: &mut Connection, sql: &str) -> DbResult<()> {

@@ -53,8 +53,50 @@ pub enum OutcomeKind {
     Cancelled {
         /// What happened to the work: `Rolled back — nothing changed.` or what was kept.
         state: String,
-        resume_hint: Option<String>,
+        resume_hint: Option<Hint>,
     },
+}
+
+/// What to do next, as the executor knows it; each surface words it with its own flags and options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hint {
+    /// Run the file again, this time skipping the statements that fail.
+    SkipFailing,
+    /// Continue at this input line.
+    ResumeFrom(u64),
+    /// The script can't run in the transaction it asked for; let each statement commit on its own.
+    OwnTransactions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    /// `quarry -f file` or a script on stdin.
+    Cli,
+    /// `\i` inside the REPL.
+    Repl,
+    Tui,
+}
+
+impl Hint {
+    pub fn text(self, surface: Surface) -> String {
+        match (self, surface) {
+            (Hint::SkipFailing, Surface::Cli) => {
+                "Fix it and run the file again, or use --continue-on-error to skip failing statements.".into()
+            }
+            (Hint::SkipFailing, Surface::Repl) => {
+                "Fix it and run \\i again, or start quarry with --continue-on-error to skip failing statements.".into()
+            }
+            (Hint::SkipFailing, Surface::Tui) => "Fix it and import again, or set On error to skip and count.".into(),
+            (Hint::ResumeFrom(n), Surface::Cli) => format!("Fix it and run again with --from-line {n} to continue."),
+            (Hint::ResumeFrom(n), Surface::Repl) => format!("Fix it and run \\i --from-line {n} <file> to continue."),
+            (Hint::ResumeFrom(n), Surface::Tui) => {
+                format!("Statements before line {n} are committed; import again from a file that starts there.")
+            }
+            (Hint::OwnTransactions, Surface::Cli) => "Run it with --no-transaction: each statement then commits on its own.".into(),
+            (Hint::OwnTransactions, Surface::Repl) => "Run \\i --no-transaction: each statement then commits on its own.".into(),
+            (Hint::OwnTransactions, Surface::Tui) => "Set Transaction to none: each statement then commits on its own.".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -71,8 +113,10 @@ pub struct Failure {
     pub statement_line: Option<u64>,
     /// `Rolled back — nothing changed.` / `Tables created before the error remain (MySQL can't roll back DDL).`
     pub state: String,
-    /// `Re-run with --continue to skip failing statements.`
-    pub hint: Option<String>,
+    pub hint: Option<Hint>,
+    /// The database's own `detail` and `hint` for the error.
+    pub db_detail: Option<String>,
+    pub db_hint: Option<String>,
 }
 
 impl Progress {
