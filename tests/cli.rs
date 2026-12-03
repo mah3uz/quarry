@@ -1157,3 +1157,55 @@ fn copy_to_a_reader_that_goes_away_frees_the_session_at_once() {
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "the next command waited {:?}", started.elapsed());
     assert_eq!(std::fs::read_to_string(&after).unwrap_or_default(), "after\n", "{}", stderr(&o));
 }
+
+/// After Ctrl-C, nothing may go on reading the terminal for the cancelled copy: the next line typed
+/// belongs to the prompt.
+#[cfg(unix)]
+#[test]
+fn copy_from_a_terminal_cancelled_leaves_the_next_line_to_the_prompt() {
+    let Some(url) = server("QUARRY_TEST_PG", "postgres://postgres@127.0.0.1:5432/postgres") else { return };
+    if Command::new("tmux").arg("-V").output().is_err() {
+        eprintln!("SKIP: no tmux");
+        return;
+    }
+    let admin = with_database(&url, "postgres");
+    let name = format!("quarry_test_copy_tty{}", std::process::id());
+    fresh_databases(&admin, &[&name]);
+    let db = with_database(&url, &name);
+    assert!(quarry(&[&db, "-e", "create table t (a int)"], None).status.success());
+    let dir = test_dir("copy-tty");
+    let after = dir.join("after.txt");
+    let socket = format!("quarry-test-{}", std::process::id());
+    let tmux = |args: &[&str]| Command::new("tmux").args(["-L", &socket]).args(args).output().unwrap();
+    let run = format!(
+        "env QUARRY_CONFIG_DIR={} QUARRY_DATA_DIR={} NO_COLOR=1 TERM=xterm {} {db}",
+        dir.join("config").display(),
+        dir.join("data").display(),
+        env!("CARGO_BIN_EXE_quarry")
+    );
+    tmux(&["new-session", "-d", "-s", "q", "-x", "150", "-y", "40", &run]);
+    let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    pause(2000);
+    tmux(&["send-keys", "-t", "q", "-l", "\\copy t from stdin"]);
+    tmux(&["send-keys", "-t", "q", "Enter"]);
+    pause(1000);
+    tmux(&["send-keys", "-t", "q", "-l", "1"]);
+    tmux(&["send-keys", "-t", "q", "Enter"]);
+    pause(500);
+    tmux(&["send-keys", "-t", "q", "C-c"]);
+    pause(1000);
+    tmux(&["send-keys", "-t", "q", "-l", &format!("\\copy (select 40 + 2) to '{}'", after.display())]);
+    tmux(&["send-keys", "-t", "q", "Enter"]);
+    for _ in 0..50 {
+        if after.exists() {
+            break;
+        }
+        pause(100);
+    }
+    let screen = String::from_utf8_lossy(&tmux(&["capture-pane", "-p", "-t", "q"]).stdout).into_owned();
+    tmux(&["kill-server"]);
+    let rows = tsv(&db, "select count(*) from t");
+    drop_databases(&admin, &[&name]);
+    assert_eq!(std::fs::read_to_string(&after).unwrap_or_default(), "42\n", "the prompt never got the line:\n{screen}");
+    assert_eq!(rows, "count\n0\n", "the cancelled copy kept nothing");
+}
