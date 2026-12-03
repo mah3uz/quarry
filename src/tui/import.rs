@@ -373,7 +373,7 @@ impl ImportForm {
         radio_row(buf, vx, y, &names, self.tx, focused, &disabled, theme);
         y += 1;
         let note = match (self.tx_blocker(), self.detected_ref()) {
-            (Some(why), _) => Some(format!("one transaction is off: {why}")),
+            (Some(why), _) => Some(why),
             (None, Some(d)) if self.backend() == Backend::MySql && d.scan.ddl.is_some() => {
                 Some("MySQL commits at each CREATE, ALTER or DROP: DDL can't be rolled back".into())
             }
