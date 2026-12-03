@@ -19,11 +19,10 @@ use crate::config::Config;
 use crate::conn::ConnSpec;
 use crate::conn::ssh::Tunnel;
 use crate::db::{Backend, Catalog, Column, Connection, DbError, ErrorKind, ExecEvent, Notice, PlanNode, Row, Summary};
-use crate::import::reader::{Item, ScriptReader};
 use crate::import::run::{self as import_run, Importer, Prescan, Step};
 use crate::import::{ImportOptions, OnError, TxMode, input};
 use crate::output::sink::Sinks;
-use crate::progress::{Failure, Outcome as TransferOutcome, OutcomeKind, Progress, TransferKind};
+use crate::progress::{Failure, Outcome as TransferOutcome, OutcomeKind, Progress, Surface, TransferKind};
 use crate::output::{self, Expanded, OutputOptions, TableFormat, pager};
 use crate::special::favorites::Favorites;
 use crate::special::{self, Special, Titled, introspect};
@@ -607,7 +606,7 @@ impl Session {
             Special::Edit { file, query } => self.edit_external(file, query),
             Special::Source { path, opts } => {
                 let saved = self.last_query.clone();
-                let (_, flow) = self.import_script(Some(Path::new(&path)), opts);
+                let (_, flow) = self.script(Some(Path::new(&path)), opts, Surface::Repl);
                 self.last_query = saved;
                 return flow;
             }
@@ -951,13 +950,17 @@ impl Session {
     /// their own lines, as psql and mysql input files are. Stops at the first error unless
     /// `continue_on_error`, and at `\q`, which it passes on.
     pub fn import_script(&mut self, path: Option<&Path>, opts: ImportOptions) -> (bool, Flow) {
+        self.script(path, opts, Surface::Cli)
+    }
+
+    fn script(&mut self, path: Option<&Path>, opts: ImportOptions, surface: Surface) -> (bool, Flow) {
         self.script_dirs.push(path.and_then(Path::parent).map(Path::to_path_buf));
-        let r = self.run_import(path, opts);
+        let r = self.run_import(path, opts, surface);
         self.script_dirs.pop();
         r
     }
 
-    fn run_import(&mut self, path: Option<&Path>, mut opts: ImportOptions) -> (bool, Flow) {
+    fn run_import(&mut self, path: Option<&Path>, mut opts: ImportOptions, surface: Surface) -> (bool, Flow) {
         let before = self.errors.get();
         let backend = self.conn.backend();
         let delimiter = self.delimiter();
@@ -1017,16 +1020,13 @@ impl Session {
             }),
             None => input::stdin(),
         };
-        let mut input = match input {
+        let input = match input {
             Ok(i) => i,
             Err(e) => {
                 self.fail(&e.to_string());
                 return (false, Flow::Continue);
             }
         };
-        if self.config.main.log_queries && !opts.dry_run {
-            input.reader = self.log_statements(input.reader, backend, &delimiter, opts.from_line);
-        }
         let had_ddl = scan.as_ref().is_some_and(|s| s.ddl.is_some());
         let (on_error, dry_run) = (opts.on_error, opts.dry_run);
         let mut importer = Importer::new(input, scan, backend, &delimiter, self.spec.label(), opts);
@@ -1038,6 +1038,19 @@ impl Session {
         let shown = Arc::new(Mutex::new(Shown { live, limit, ..Default::default() }));
         let sink = shown.clone();
         importer.show_results(Box::new(move |ev| sink.lock().unwrap_or_else(PoisonError::into_inner).event(ev)));
+        let mut log = (self.config.main.log_queries && !dry_run).then(|| open_log(&self.config.log_path())).flatten().map(std::io::BufWriter::new);
+        let sink = shown.clone();
+        importer.on_statement(Box::new(move |d| {
+            if !d.notices.is_empty() {
+                sink.lock().unwrap_or_else(PoisonError::into_inner).notices.extend(d.notices.iter().cloned());
+            }
+            if let Some(log) = log.as_mut()
+                && !crate::repl::editing::is_sensitive(d.sql)
+            {
+                let status = d.error.map_or("ok".to_string(), |e| format!("error: {}", e.message.replace('\n', " ")));
+                write_log(log, d.elapsed, &status, d.sql);
+            }
+        }));
 
         let mut view = Some(ProgressView::start(importer.progress(), self.palette.clone()));
         let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
@@ -1101,11 +1114,8 @@ impl Session {
             let at = f.location.as_deref().unwrap_or("");
             self.err(&format!("{} {at}  {code}  {}", crate::icons::get().error, f.message));
         }
-        for n in importer.notices() {
-            eprintln!("{}", self.palette.warning(&format!("{}: {}", n.severity, n.message)));
-        }
         if std::io::stderr().is_terminal() || errors > 0 || dry_run {
-            eprintln!("{}", render_outcome(&outcome, terminal_width(), &self.palette));
+            eprintln!("{}", render_outcome(&outcome, terminal_width(), &self.palette, surface));
         }
         self.last = Some((outcome.elapsed, errors == 0));
         if let Some(db) = self.conn.info().database.clone() {
@@ -1115,36 +1125,6 @@ impl Session {
             self.refresh_catalog();
         }
         (self.errors.get() == before, flow)
-    }
-
-    /// One handle for the whole import: a second reader on a copy of the input writes each
-    /// statement to the query log as the importer reads it.
-    fn log_statements(&self, reader: Box<dyn BufRead + Send>, backend: Backend, delimiter: &str, from_line: Option<u64>) -> Box<dyn BufRead + Send> {
-        let path = self.config.log_path();
-        let _ = ensure_dir(&path);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let Ok(mut log) = opts.open(&path) else { return reader };
-        let (tx, rx) = std::sync::mpsc::sync_channel(64);
-        let delimiter = delimiter.to_string();
-        std::thread::spawn(move || {
-            let chunks = ChunkReader { rx, buf: Vec::new(), pos: 0 };
-            let mut lines = std::io::BufWriter::new(&mut log);
-            for item in ScriptReader::new(chunks, backend, &delimiter) {
-                let Ok(Item::Sql { text, line, .. }) = item else { continue };
-                if from_line.is_some_and(|f| line < f) || crate::repl::editing::is_sensitive(&text) {
-                    continue;
-                }
-                let _ = writeln!(lines, "{}\t-\tscript\t{}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), text.replace('\n', " "));
-            }
-            let _ = lines.flush();
-        });
-        Box::new(LogTee { inner: reader, tx })
     }
 
     /// Prints the rows the script's statements returned since the last step, with the progress
@@ -1158,7 +1138,11 @@ impl Session {
             return;
         }
         let paused = view.take().map(ProgressView::finish).is_some();
-        let o = Outcome { blocks, notices, result: Ok(()), truncated, streamed: false, elapsed: Duration::ZERO };
+        // Notices go to stderr, so a machine format on stdout stays parseable.
+        for n in &notices {
+            eprintln!("{}", self.palette.warning(&format!("{}: {}", n.severity, n.message)));
+        }
+        let o = Outcome { blocks, notices: Vec::new(), result: Ok(()), truncated, streamed: false, elapsed: Duration::ZERO };
         // A script's statements aren't timed one by one; the summary has the total.
         let timing = std::mem::replace(&mut self.timing, false);
         self.present("", &o, false);
@@ -1395,6 +1379,8 @@ impl Session {
                 statement_line: None,
                 state: state.to_string(),
                 hint: None,
+                db_detail: None,
+                db_hint: None,
             })
         };
         let kept = if dest.exists() { "The existing file was left as it was." } else { "No file was written." };
@@ -1418,7 +1404,7 @@ impl Session {
             self.count_error();
         }
         let outcome = TransferOutcome { progress, elapsed: started.elapsed(), result: kind };
-        self.msg(&render_outcome(&outcome, width, &self.palette));
+        self.msg(&render_outcome(&outcome, width, &self.palette, Surface::Repl));
     }
 }
 
@@ -1522,76 +1508,6 @@ fn copy_until(from: &mut impl Read, to: &mut impl Write, stop: &AtomicBool) -> s
     Err(std::io::Error::other("cancelled"))
 }
 
-/// Passes the script on to a second reader that logs each statement, so `log_queries` covers
-/// scripts without a hook inside the importer.
-struct LogTee {
-    inner: Box<dyn BufRead + Send>,
-    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
-}
-
-impl Read for LogTee {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let n = {
-            let avail = self.fill_buf()?;
-            let n = avail.len().min(out.len());
-            out[..n].copy_from_slice(&avail[..n]);
-            n
-        };
-        self.consume(n);
-        Ok(n)
-    }
-}
-
-impl BufRead for LogTee {
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        self.inner.fill_buf()
-    }
-
-    fn consume(&mut self, n: usize) {
-        if n > 0
-            && let Ok(buf) = self.inner.fill_buf()
-        {
-            let _ = self.tx.send(buf[..n.min(buf.len())].to_vec());
-        }
-        self.inner.consume(n);
-    }
-}
-
-struct ChunkReader {
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
-    buf: Vec<u8>,
-    pos: usize,
-}
-
-impl Read for ChunkReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let n = {
-            let avail = self.fill_buf()?;
-            let n = avail.len().min(out.len());
-            out[..n].copy_from_slice(&avail[..n]);
-            n
-        };
-        self.consume(n);
-        Ok(n)
-    }
-}
-
-impl BufRead for ChunkReader {
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        while self.pos >= self.buf.len() {
-            match self.rx.recv() {
-                Ok(chunk) => (self.buf, self.pos) = (chunk, 0),
-                Err(_) => return Ok(&[]),
-            }
-        }
-        Ok(&self.buf[self.pos..])
-    }
-
-    fn consume(&mut self, n: usize) {
-        self.pos += n;
-    }
-}
-
 /// Lets Ctrl-C end a prescan that is still reading.
 struct Stoppable {
     inner: Box<dyn BufRead + Send>,
@@ -1637,6 +1553,8 @@ fn command_failed(o: TransferOutcome, text: &str, line: u64) -> TransferOutcome 
         statement_line: Some(line),
         state,
         hint: resume_hint,
+        db_detail: None,
+        db_hint: None,
     };
     TransferOutcome { result: OutcomeKind::Failed(f), ..o }
 }
@@ -1651,6 +1569,16 @@ fn log_query(path: &std::path::Path, sql: &str, o: &Outcome) {
     if crate::repl::editing::is_sensitive(sql) {
         return;
     }
+    let status = match &o.result {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("error: {}", e.message.replace('\n', " ")),
+    };
+    if let Some(mut f) = open_log(path) {
+        write_log(&mut f, o.elapsed, &status, sql);
+    }
+}
+
+fn open_log(path: &std::path::Path) -> Option<std::fs::File> {
     let _ = ensure_dir(path);
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
@@ -1659,20 +1587,11 @@ fn log_query(path: &std::path::Path, sql: &str, o: &Outcome) {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    if let Ok(mut f) = opts.open(path) {
-        let status = match &o.result {
-            Ok(()) => "ok".to_string(),
-            Err(e) => format!("error: {}", e.message.replace('\n', " ")),
-        };
-        let _ = writeln!(
-            f,
-            "{}\t{}\t{}\t{}",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-            human_duration(o.elapsed),
-            status,
-            sql.replace('\n', " ")
-        );
-    }
+    opts.open(path).ok()
+}
+
+fn write_log(f: &mut impl Write, elapsed: Duration, status: &str, sql: &str) {
+    let _ = writeln!(f, "{}\t{}\t{}\t{}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), human_duration(elapsed), status, sql.replace('\n', " "));
 }
 
 pub fn install_catalog(edit: &SharedEdit, config: &Config, favorites: &Favorites, catalog: Catalog) {

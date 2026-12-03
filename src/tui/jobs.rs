@@ -17,7 +17,7 @@ use crate::import::run::{Importer, Prescan, Step};
 use crate::import::{ImportOptions, input};
 use crate::output::file::FileOut;
 use crate::output::{self, OutputOptions, TableFormat};
-use crate::progress::{Failure, Outcome, OutcomeKind, Progress, TransferKind};
+use crate::progress::{Failure, Hint, Outcome, OutcomeKind, Progress, Surface, TransferKind};
 use crate::repl::progress::Rate;
 use crate::repl::prompt::human_duration;
 
@@ -181,6 +181,8 @@ fn failed(location: &str, message: String, code: Option<String>, state: &str) ->
         statement_line: None,
         state: state.to_string(),
         hint: None,
+        db_detail: None,
+        db_hint: None,
     })
 }
 
@@ -355,6 +357,8 @@ fn client_command(o: Outcome, text: &str, line: u64) -> Outcome {
         statement_line: Some(line),
         state,
         hint: None,
+        db_detail: None,
+        db_hint: None,
     };
     Outcome { result: OutcomeKind::Failed(failure), ..o }
 }
@@ -503,6 +507,7 @@ pub fn details(o: &Outcome, size: Option<u64>, backend: Backend) -> (MessageKind
     let p = &o.progress;
     let indent = |tone, text: &str| vec![(Tone::Text, "  ".to_string()), (tone, text.to_string())];
     let hint = |h: &str| vec![(Tone::Text, "  ".to_string()), (Tone::Info, "hint: ".to_string()), (Tone::Text, h.to_string())];
+    let next = |h: &Hint| hint(&h.text(Surface::Tui));
     let took = human_duration(o.elapsed);
     match &o.result {
         OutcomeKind::Done { objects, transactions } => {
@@ -528,7 +533,7 @@ pub fn details(o: &Outcome, size: Option<u64>, backend: Backend) -> (MessageKind
                 indent(Tone::Muted, &work(p, None).join(" · ")),
                 indent(Tone::Text, state),
             ];
-            lines.extend(resume_hint.as_deref().map(hint));
+            lines.extend(resume_hint.as_ref().map(next));
             (MessageKind::Notice, lines)
         }
         OutcomeKind::Failed(f) => {
@@ -545,6 +550,12 @@ pub fn details(o: &Outcome, size: Option<u64>, backend: Backend) -> (MessageKind
             let mut message = f.message.trim().lines();
             let mut lines = vec![head, vec![(Tone::Text, "  ".into()), (Tone::Error, format!("{code}  {}", message.next().unwrap_or_default()))]];
             lines.extend(message.map(|l| indent(Tone::Error, l)));
+            if let Some(d) = &f.db_detail {
+                lines.push(vec![(Tone::Text, "  ".into()), (Tone::Muted, "detail: ".into()), (Tone::Text, d.clone())]);
+            }
+            if let Some(h) = &f.db_hint {
+                lines.push(hint(h));
+            }
             if let Some(sql) = &f.statement {
                 let first = f.statement_line;
                 let last = first.map_or(0, |n| n + sql.lines().count().saturating_sub(1) as u64);
@@ -557,7 +568,7 @@ pub fn details(o: &Outcome, size: Option<u64>, backend: Backend) -> (MessageKind
             if !f.state.is_empty() {
                 lines.push(indent(Tone::Text, &f.state));
             }
-            lines.extend(f.hint.as_deref().map(hint));
+            lines.extend(f.hint.as_ref().map(next));
             (MessageKind::Error, lines)
         }
     }
@@ -748,6 +759,8 @@ mod tests {
             statement_line: Some(23),
             state: "Rolled back — nothing changed.".into(),
             hint: None,
+            db_detail: None,
+            db_hint: None,
         };
         let failed = import_outcome(OutcomeKind::Failed(f));
         assert_eq!(
@@ -806,7 +819,9 @@ mod tests {
             statement: Some("DROP TABLE customers".into()),
             statement_line: Some(3),
             state: "Rolled back — nothing changed.".into(),
-            hint: Some("Fix it and run the file again.".into()),
+            hint: Some(Hint::SkipFailing),
+            db_detail: Some("constraint orders_customer_fkey on table orders depends on table customers".into()),
+            db_hint: Some("Use DROP ... CASCADE to drop the dependent objects too.".into()),
         }))
     }
 
@@ -820,13 +835,15 @@ mod tests {
             [
                 "Import failed at shop_clean.sql:3 (statement 2)",
                 "  ERROR 2BP01  cannot drop table customers because other objects depend on it",
+                "  detail: constraint orders_customer_fkey on table orders depends on table customers",
+                "  hint: Use DROP ... CASCADE to drop the dependent objects too.",
                 &format!("     3 {} DROP TABLE customers", crate::icons::glyph("│")),
                 "  Rolled back — nothing changed.",
-                "  hint: Fix it and run the file again.",
+                "  hint: Fix it and import again, or set On error to skip and count.",
             ]
             .join("\n")
         );
-        assert!(lines[2].contains(&(Tone::Sql(Backend::Postgres), "DROP TABLE customers".into())), "the statement is highlighted as SQL");
+        assert!(lines[4].contains(&(Tone::Sql(Backend::Postgres), "DROP TABLE customers".into())), "the statement is highlighted as SQL");
         assert_eq!(needs_reading(&import_failure()).as_deref(), Some("Import into postgres@local/shop"));
     }
 
@@ -858,13 +875,13 @@ mod tests {
     /// A cancel that kept committed work says how to resume; one that kept nothing has nothing to act on.
     #[test]
     fn cancel_details_give_the_state_and_the_resume_hint() {
-        let kept = OutcomeKind::Cancelled { state: "2 statements before line 9 committed.".into(), resume_hint: Some("Run it again with --from-line 9 to continue.".into()) };
+        let kept = OutcomeKind::Cancelled { state: "2 statements before line 9 committed.".into(), resume_hint: Some(Hint::ResumeFrom(9)) };
         let o = import_outcome(kept);
         let (kind, lines) = details(&o, None, Backend::Postgres);
         assert!(matches!(kind, MessageKind::Notice));
         assert_eq!(
             super::super::tabs::plain(&lines),
-            "Import cancelled after 1.25 s\n  2,400 rows · 12 statements\n  2 statements before line 9 committed.\n  hint: Run it again with --from-line 9 to continue."
+            "Import cancelled after 1.25 s\n  2,400 rows · 12 statements\n  2 statements before line 9 committed.\n  hint: Statements before line 9 are committed; import again from a file that starts there."
         );
         assert!(needs_reading(&o).is_some());
         let dump = outcome(TransferKind::Dump, OutcomeKind::Cancelled { state: "No file was written.".into(), resume_hint: None });

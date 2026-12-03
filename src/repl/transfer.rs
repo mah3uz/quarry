@@ -12,7 +12,7 @@ use super::session::{Session, format_error, terminal_width};
 use crate::db::{Backend, DbError, ExecEvent};
 use crate::dump::{DumpOptions, DumpSummary};
 use crate::output::file::FileOut;
-use crate::progress::{Failure, Outcome, OutcomeKind, Progress, TransferKind};
+use crate::progress::{Failure, Outcome, OutcomeKind, Progress, Surface, TransferKind};
 use crate::special::transfer::{CopyArgs, CopyDirection, CopyFile, DumpArgs};
 
 const CHUNK: usize = 64 * 1024;
@@ -300,6 +300,8 @@ impl Session {
                     statement_line: None,
                     state: kept.to_string(),
                     hint: None,
+                    db_detail: None,
+                    db_hint: None,
                 })
             }
         };
@@ -307,7 +309,7 @@ impl Session {
         if !ok {
             self.transfer_error();
         }
-        let text = render_outcome(&Outcome { progress, elapsed: started.elapsed(), result }, terminal_width(), &self.palette);
+        let text = render_outcome(&Outcome { progress, elapsed: started.elapsed(), result }, terminal_width(), &self.palette, Surface::Repl);
         let stderr_tty = io::stderr().is_terminal();
         if !ok || (data_on_stdout && stderr_tty) {
             eprintln!("{text}");

@@ -10,7 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::prompt::human_duration;
 use super::style::Palette;
 use crate::icons::{self, IconSet};
-use crate::progress::{Failure, Outcome, OutcomeKind, Progress, TransferKind};
+use crate::progress::{Failure, Outcome, OutcomeKind, Progress, Surface, TransferKind};
 use crate::theme::{ColorDepth, shimmer};
 
 const FRAME: Duration = Duration::from_millis(100);
@@ -329,7 +329,7 @@ fn pair(measure: Measure, done: u64, total: u64, estimated: bool) -> Spans {
 
 /// How a transfer ended, without a trailing newline. A success is one line; its counts move to
 /// the lines below when they would wrap at `width`.
-pub fn render_outcome(o: &Outcome, width: usize, palette: &Palette) -> String {
+pub fn render_outcome(o: &Outcome, width: usize, palette: &Palette, surface: Surface) -> String {
     let p = &o.progress;
     let th = &palette.theme;
     let ic = icons::get();
@@ -355,11 +355,11 @@ pub fn render_outcome(o: &Outcome, width: usize, palette: &Palette) -> String {
             let mut s = summary(head, after, work(p).to_vec(), width, palette);
             s.push_str(&format!("\n  {}", icons::plain(state)));
             if let Some(h) = resume_hint {
-                s.push_str(&format!("\n  {}{}", palette.info("hint: "), icons::plain(h)));
+                s.push_str(&format!("\n  {}{}", palette.info("hint: "), icons::plain(&h.text(surface))));
             }
             s
         }
-        OutcomeKind::Failed(f) => failure(p, f, palette),
+        OutcomeKind::Failed(f) => failure(p, f, palette, surface),
     }
 }
 
@@ -386,7 +386,7 @@ fn summary(head: String, took: String, facts: Vec<String>, width: usize, pal: &P
     lines.join("\n")
 }
 
-fn failure(p: &Progress, f: &Failure, pal: &Palette) -> String {
+fn failure(p: &Progress, f: &Failure, pal: &Palette, surface: Surface) -> String {
     let x = icons::get().error;
     let head = match (&f.location, f.statement_index) {
         (Some(at), _) => format!("{x} Stopped at {at}"),
@@ -399,6 +399,12 @@ fn failure(p: &Progress, f: &Failure, pal: &Palette) -> String {
     }
     let code = f.code.as_ref().map_or("ERROR".to_string(), |c| format!("ERROR {c}"));
     s.push_str(&format!("\n  {}  {}", pal.paint(pal.fg(pal.theme.error), &code), f.message));
+    if let Some(d) = &f.db_detail {
+        s.push_str(&format!("\n  {}{d}", pal.muted("detail: ")));
+    }
+    if let Some(h) = &f.db_hint {
+        s.push_str(&format!("\n  {}{h}", pal.info("hint: ")));
+    }
     if let Some(sql) = &f.statement {
         let first = f.statement_line;
         let last = first.map_or(0, |n| n + sql.lines().count().saturating_sub(1) as u64);
@@ -410,7 +416,7 @@ fn failure(p: &Progress, f: &Failure, pal: &Palette) -> String {
     }
     s.push_str(&format!("\n  {}", icons::plain(&f.state)));
     if let Some(h) = &f.hint {
-        s.push_str(&format!("\n  {}{}", pal.info("hint: "), icons::plain(h)));
+        s.push_str(&format!("\n  {}{}", pal.info("hint: "), icons::plain(&h.text(surface))));
     }
     s
 }
@@ -603,6 +609,7 @@ fn join(parts: Vec<Part>, pal: &Palette) -> Spans {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::progress::Hint;
     use crate::output::strip_ansi;
     use crate::theme::Theme;
 
@@ -751,7 +758,7 @@ mod tests {
 
     fn outcome(progress: Progress, result: OutcomeKind) -> String {
         let o = Outcome { progress, elapsed: Duration::from_millis(7_200), result };
-        strip_ansi(&render_outcome(&o, usize::MAX, &pal())).into_owned()
+        strip_ansi(&render_outcome(&o, usize::MAX, &pal(), Surface::Cli)).into_owned()
     }
 
     #[test]
@@ -781,9 +788,9 @@ mod tests {
     #[test]
     fn a_summary_too_wide_for_the_terminal_breaks_before_the_counts_not_mid_word() {
         let o = Outcome { progress: import(), elapsed: Duration::from_millis(7_200), result: OutcomeKind::Done { objects: None, transactions: Some("1 transaction".into()) } };
-        let out = strip_ansi(&render_outcome(&o, 60, &pal())).into_owned();
+        let out = strip_ansi(&render_outcome(&o, 60, &pal(), Surface::Cli)).into_owned();
         assert_eq!(out, format!("{} Imported shop.sql.gz in 7.20 s\n  1,204,331 rows · 3,812 statements · 1 transaction", icons::get().ok));
-        let out = strip_ansi(&render_outcome(&o, 40, &pal())).into_owned();
+        let out = strip_ansi(&render_outcome(&o, 40, &pal(), Surface::Cli)).into_owned();
         assert_eq!(out, format!("{} Imported shop.sql.gz in 7.20 s\n  1,204,331 rows · 3,812 statements\n  1 transaction", icons::get().ok));
     }
 
@@ -797,7 +804,9 @@ mod tests {
             statement: Some("INSERT INTO public.users\nVALUES (42, 'ana', …);".into()),
             statement_line: Some(18_233),
             state: "Rolled back — nothing changed.".into(),
-            hint: Some("Re-run with --continue to skip failing statements.".into()),
+            hint: Some(Hint::SkipFailing),
+            db_detail: Some("Key (id)=(42) already exists.".into()),
+            db_hint: None,
         };
         let x = icons::get().error;
         assert_eq!(
@@ -805,14 +814,15 @@ mod tests {
             [
                 format!("{x} Stopped at shop.sql.gz:18233 (statement 3,902)").as_str(),
                 "  ERROR 23505  duplicate key value violates unique constraint \"users_pkey\"",
+                "  detail: Key (id)=(42) already exists.",
                 "  18233 │ INSERT INTO public.users",
                 "  18234 │ VALUES (42, 'ana', …);",
                 "  Rolled back — nothing changed.",
-                "  hint: Re-run with --continue to skip failing statements.",
+                "  hint: Fix it and run the file again, or use --continue-on-error to skip failing statements.",
             ]
             .join("\n")
         );
-        let bare = Failure { location: None, statement_index: None, code: None, statement: None, hint: None, ..f };
+        let bare = Failure { location: None, statement_index: None, code: None, statement: None, hint: None, db_detail: None, ..f };
         assert_eq!(
             outcome(export(), OutcomeKind::Failed(bare)),
             format!("{x} Export failed\n  ERROR  duplicate key value violates unique constraint \"users_pkey\"\n  Rolled back — nothing changed.")
@@ -821,11 +831,11 @@ mod tests {
 
     #[test]
     fn a_cancel_says_how_far_it_got_and_how_to_resume() {
-        let c = OutcomeKind::Cancelled { state: "Committed up to line 18232.".into(), resume_hint: Some("--from-line 18233".into()) };
+        let c = OutcomeKind::Cancelled { state: "Committed up to line 18232.".into(), resume_hint: Some(Hint::ResumeFrom(18233)) };
         assert_eq!(
             outcome(import(), c),
             format!(
-                "{} Import cancelled after 7.20 s — 1,204,331 rows · 3,812 statements\n  Committed up to line 18232.\n  hint: --from-line 18233",
+                "{} Import cancelled after 7.20 s — 1,204,331 rows · 3,812 statements\n  Committed up to line 18232.\n  hint: Fix it and run again with --from-line 18233 to continue.",
                 icons::get().warning
             )
         );
