@@ -37,12 +37,19 @@ was committed. Without a terminal on stderr, a script that succeeds prints no su
 ## Importing dumps
 
 `-f`, stdin and `\i` all load dumps from `pg_dump`, `mysqldump`, `mariadb-dump`, `sqlite3 .dump`
-and quarry's own `\dump`, including Postgres `COPY … FROM stdin` blocks:
+and quarry's own dumps, including Postgres `COPY … FROM stdin` blocks. In the TUI, the
+[Import dialog](/guides/tui#import-export-and-dump) does the same with the same options:
 
 ```sh
 quarry postgres://me@localhost/app -f app.sql.gz
 zstd -dc shop.sql.zst | quarry mysql://root@127.0.0.1/shop
 ```
+
+**Writing a dump.** `quarry --dump shop.sql.gz` writes a SQL script of the database, and `\dump`
+does the same in the REPL. A name ending in `.gz` or `.zst` compresses it. `--dump-table`
+(repeatable), `--schema-only`, `--data-only` and `--rows-per-insert N` choose what goes in, and an
+existing file is replaced only with `--overwrite`. See [Command-line options](/reference/cli) and
+the [TUI](/guides/tui#import-export-and-dump) for the Dump dialog.
 
 **Compressed files.** gzip, zstd and tar archives (`.tar`, `.tar.gz`, `.tar.zst`) holding one
 `.sql` file are recognised by their content, not their name. A `pg_dump` custom-format archive is
@@ -137,7 +144,9 @@ You don't need a separate command to save results from an interactive session:
 
 | Command | Does |
 |---|---|
-| `\export csv out.csv select …` | Writes the complete result of the query to a file, in any format |
+| `\export csv out.csv.gz select …` | Writes the complete result of the query to a file, in any format. A name ending in `.gz` or `.zst` is compressed |
+| `\dump [file] [table …]` | Writes a SQL script of the database; `.gz` and `.zst` compress |
+| `\copy orders to 'orders.csv.gz' with (format csv, header)` | Postgres only: psql's client-side `COPY` between a table (or a `(query)`) and a file; `from` reads gzip and zstd too |
 | `\o out.txt` | Sends the **next** result to a file instead of the screen |
 | `tee out.txt` | Copies **every** result to a file until `notee`. Appends by default; `tee -o` overwrites. |
 | `\| wc -l` | Pipes the next result into a shell command |
@@ -149,6 +158,9 @@ In an interactive session, `\export` still asks before fetching more than `row_l
 answering no truncates the export. For very large exports, run the query from a script with `-F`,
 or set `row_limit = 0` to turn the question off.
 :::
+
+In the TUI, <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>Alt</kbd>+<kbd>D</kbd> and <kbd>Alt</kbd>+<kbd>I</kbd> open dialogs for export, dump and import that run in the
+background: see [Import, export and dump](/guides/tui#import-export-and-dump).
 
 ## Logging every statement
 
